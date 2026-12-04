@@ -1,0 +1,27 @@
+# Datos de wallets: nunca subir a git
+data/*
+!data/.gitkeep
+
+# Archivos de Monero
+*.keys
+*.address.txt
+*.log
+monero-wallet-rpc.log
+bitmonero.log
+
+# Configuración local (la plantilla sí se versiona)
+bunker.conf
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# Editores / sistema
+.DS_Store
+*.swp
+*.swo
+*~

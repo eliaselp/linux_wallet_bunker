@@ -1,0 +1,37 @@
+# Linux Wallet Bunker — configuración de ejemplo
+#
+# Copia este archivo a <data-dir>/bunker.conf y ajusta los valores.
+# No guardes secretos aquí: este archivo no debe contener contraseñas ni semillas.
+
+[bunker]
+
+# mainnet | stagenet | testnet
+network = mainnet
+
+# Nodo monerod. Para un nodo local: 127.0.0.1:18081
+# stagenet: 127.0.0.1:38081
+# testnet:  127.0.0.1:28081
+daemon_address = 127.0.0.1:18081
+
+# true solo si el nodo es tuyo y confías en él.
+trusted_daemon = false
+
+# No conectar a ningún nodo (solo dirección/saldo en caché; no permite enviar).
+offline = false
+
+# No sincronizar automáticamente al abrir una wallet.
+no_refresh = false
+
+# Segundos máximos para sincronizar y para arrancar/descifrar.
+refresh_timeout = 120
+startup_timeout = 120
+
+# Binarios. Pueden ser nombres en PATH o rutas absolutas.
+monero_wallet_rpc = monero-wallet-rpc
+qrencode = qrencode
+
+# Solo para pruebas en un directorio sin cifrar. No usar con fondos reales.
+allow_unencrypted = false
+
+# Permite contraseñas nuevas de menos de 12 caracteres. No recomendado.
+allow_weak_password = false
