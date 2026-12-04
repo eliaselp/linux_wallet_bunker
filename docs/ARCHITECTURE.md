@@ -46,14 +46,18 @@ la parte crítica (claves, firma, red) queda en el código auditado de Monero.
 Se lanza por sesión de wallet con:
 
 ```
-monero-wallet-rpc --config-file /dev/shm/bunker-rpc-XXXX/rpc.conf
+monero-wallet-rpc --config-file /proc/self/fd/N
 ```
+
+`N` es un fd heredado (`pass_fds`) de un archivo en `/dev/shm` que se
+desvincula justo después de `Popen`; el hijo lo lee por el fd.
 
 El archivo de configuración contiene:
 
 ```ini
 wallet-dir=/ruta/data/wallet_ahorro
 rpc-bind-ip=127.0.0.1
+rpc-use-ipv6=0
 rpc-bind-port=<efímero>
 rpc-login=bunker:<aleatorio>
 log-file=/dev/null
@@ -63,8 +67,17 @@ offline=1                 # o daemon-address=...
 
 No se pasa `--wallet-file`: el RPC arranca **sin wallet abierta** y espera un
 `open_wallet`/`create_wallet` autenticado. Así la contraseña viaja en el cuerpo
-JSON y no en `argv`. Después del arranque, el archivo de configuración se
-borra; el proceso ya tiene sus credenciales en memoria.
+JSON y no en `argv`. El archivo de configuración se pasa al hijo mediante un fd
+heredado (`--config-file /proc/self/fd/N`) y su nombre se desvincula
+inmediatamente, antes de esperar el arranque; el proceso ya tiene sus
+credenciales en memoria. El hijo se lanza con `PR_SET_PDEATHSIG=SIGTERM`,
+`PR_SET_DUMPABLE=0` y sin core dumps; antes de cada RPC se comprueba que sigue
+vivo.
+
+**Límite:** un proceso hostil del mismo UID todavía podría inspeccionar
+`/proc/<pid>/fd/N` si el sistema lo permite, o el HTTP plano de loopback. No hay
+aislamiento real entre procesos del mismo usuario; para eso hace falta otro
+UID/VM. Digest autentica, no cifra.
 
 ### `qrencode`
 
@@ -93,11 +106,15 @@ Usuario                 bunker.py                    monero-wallet-rpc
   │                        ├─ get_address ──────────────────►│
   │                        │◄──────────── address ──────────┤
   │◄─ mostrar semilla ─────┤                                │
-  ├─ confirmar 3 palabras ►│                                │
+  ├─ "ya la copié" ───────►│ limpia pantalla                │
+  ├─ confirmar 3 palabras ►│ (sin eco)                      │
   │                        ├─ close_wallet ────────────────►│
   │                        ├─ SIGTERM ──────────────────────►│
-  │                        └─ borra /dev/shm/bunker-rpc-*    │
+  │                        └─ desvincula rpc.conf de /dev/shm │
 ```
+
+`meta.json` se crea con `seed_confirmed=false` y solo pasa a `true` si el quiz
+se completa. Si queda `false`, la interfaz permite recibir pero bloquea enviar.
 
 ## Flujo de apertura y sesión
 
@@ -124,15 +141,17 @@ Usuario                 bunker.py                    monero-wallet-rpc
 
 ```
 INICIO
-  └─ verificar data-dir / cifrado / binarios / lock
-       └─ MENÚ WALLETS
-            ├─ crear → CREANDO → semilla → confirmar → MENÚ
-            ├─ abrir → AUTENTICANDO → SESIÓN
-            │                           ├─ recibir
-            │                           ├─ enviar → confirmar → transfer
-            │                           ├─ actualizar
-            │                           └─ cerrar
-            └─ salir
+  └─ TTY / core dumps / data-dir existente y 0700
+       └─ detectar dm-crypt (/proc/self/mountinfo + dm/uuid)
+            └─ verificar binarios + lock
+                 └─ MENÚ WALLETS
+                      ├─ crear → CREANDO → semilla → quiz → MENÚ
+                      ├─ abrir → AUTENTICANDO → SESIÓN
+                      │                           ├─ recibir
+                      │                           ├─ enviar → confirmar → transfer
+                      │                           ├─ actualizar
+                      │                           └─ cerrar
+                      └─ salir
 ```
 
 ## Decisiones y compensaciones
@@ -143,10 +162,12 @@ INICIO
 | Arrancar RPC sin wallet | Contraseña fuera de `argv`/disco | Un paso RPC más (`open_wallet`) |
 | Config en `/dev/shm` | No persistir credenciales RPC | Depende de tmpfs (Linux) |
 | Digest aleatorio | Evita RPC local abierto | Implementación propia del handshake |
-| `--offline` | Recepción/air-gap | Sin envío ni saldo fresco |
+| `--offline` | Recepción/air-gap | Envío bloqueado y saldo en caché |
 | Sin `shell=True` | Evita inyección | Más código de subprocess |
 | Sin reintento en `transfer` | Evita doble gasto por timeout | Si falla la red, el usuario repite a mano |
-| Semilla solo en pantalla | No crear copias en disco | Depende de que el usuario la copie bien |
+| Semilla solo en pantalla | No crear copias en disco | Depende de que el usuario la copie bien; el quiz es básico |
+| `seed_confirmed` en meta | Evita enviar sin respaldo confirmado | Se puede editar a mano; no es una prueba criptográfica |
+| HTTP plano en loopback | Monero no ofrece TLS fácil en todas las versiones | `CAP_NET_RAW`/mismo UID quedan fuera del modelo |
 
 ## Manejo de errores
 

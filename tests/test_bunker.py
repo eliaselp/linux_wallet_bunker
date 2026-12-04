@@ -39,15 +39,26 @@ class AmountTests(unittest.TestCase):
             "1": 10**12,
             "1.5": 1_500_000_000_000,
             "0.000000000001": 1,
-            "1,5": 1_500_000_000_000,
             "1.0000000000000": 10**12,
             " 0.25 ": 250_000_000_000,
+            "18446744.073709551615": 2**64 - 1,
         }
         for text, expected in cases.items():
             self.assertEqual(bunker.parse_xmr_amount(text), expected, text)
 
     def test_parse_xmr_rejects(self):
-        for text in ("", "0", "-1", "abc", "0.0000000000001", "1.0000000000001"):
+        for text in (
+            "",
+            "0",
+            "-1",
+            "abc",
+            "0.0000000000001",
+            "1.0000000000001",
+            "1,5",
+            "1,000",
+            "1e999",
+            "18446744.073709551616",
+        ):
             with self.assertRaises(bunker.BunkerError, msg=text):
                 bunker.parse_xmr_amount(text)
 
@@ -62,14 +73,24 @@ class AddressTests(unittest.TestCase):
     def test_valid_address(self):
         self.assertEqual(bunker.normalize_address(REAL_ADDRESS), REAL_ADDRESS)
         self.assertEqual(
-            bunker.normalize_address("monero:" + REAL_ADDRESS + "?tx_amount=1.5"),
-            REAL_ADDRESS,
+            bunker.parse_monero_uri("monero:" + REAL_ADDRESS + "?tx_amount=1.5"),
+            (REAL_ADDRESS, 1_500_000_000_000),
+        )
+        self.assertEqual(
+            bunker.parse_monero_uri("monero:" + REAL_ADDRESS),
+            (REAL_ADDRESS, None),
         )
 
     def test_invalid_address(self):
         for text in ("", "abc", REAL_ADDRESS[:-1], REAL_ADDRESS[:-1] + "0"):
             with self.assertRaises(bunker.BunkerError, msg=text):
                 bunker.normalize_address(text)
+
+    def test_uri_with_unsupported_payment_id(self):
+        with self.assertRaises(bunker.BunkerError):
+            bunker.parse_monero_uri(
+                "monero:" + REAL_ADDRESS + "?tx_payment_id=0011223344556677"
+            )
 
 
 class DaemonAddressTests(unittest.TestCase):
@@ -92,7 +113,16 @@ class DaemonAddressTests(unittest.TestCase):
         )
 
     def test_rejects(self):
-        for value in ("", "host:0", "host:99999", "host:abc", "a b:18081", "host/path"):
+        for value in (
+            "",
+            "host:0",
+            "host:99999",
+            "host:abc",
+            "a b:18081",
+            "host/path",
+            "https://node.example:18081",
+            'host#comment:18081',
+        ):
             with self.assertRaises(bunker.ConfigError, msg=value):
                 bunker.normalize_daemon_address(value, "mainnet")
 
@@ -167,6 +197,10 @@ class WalletFilesTests(unittest.TestCase):
             meta = bunker.read_meta(directory)
             self.assertEqual(meta["name"], "wallet_x")
             self.assertEqual(meta["network"], "stagenet")
+            self.assertFalse(meta["seed_confirmed"])
+            self.assertTrue((directory / "meta.json").stat().st_mode & 0o077 == 0)
+            bunker.update_meta(directory, seed_confirmed=True)
+            self.assertTrue(bunker.read_meta(directory)["seed_confirmed"])
             self.assertTrue((directory / "meta.json").stat().st_mode & 0o077 == 0)
 
 
@@ -184,6 +218,7 @@ class SettingsTests(unittest.TestCase):
                 "startup_timeout = 90\n",
                 encoding="utf-8",
             )
+            config.chmod(0o600)
             args = bunker.parse_args(
                 ["--data-dir", str(root), "--config", str(config)]
             )
@@ -199,6 +234,7 @@ class SettingsTests(unittest.TestCase):
             root = Path(temp)
             config = root / "bunker.conf"
             config.write_text("[bunker]\nnetwork = mainnet\n", encoding="utf-8")
+            config.chmod(0o600)
             args = bunker.parse_args(
                 [
                     "--data-dir",
@@ -214,6 +250,41 @@ class SettingsTests(unittest.TestCase):
             settings = bunker.load_settings(args)
             self.assertEqual(settings.network, "testnet")
             self.assertEqual(settings.daemon_address, "node:28081")
+
+
+class MountTests(unittest.TestCase):
+    def test_dm_crypt_detection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            lvm_dir = root / "dev" / "block" / "253:0" / "dm"
+            lvm_dir.mkdir(parents=True)
+            (lvm_dir / "uuid").write_text("LVM-abc123\n")
+            self.assertFalse(bunker._has_dm_crypt("253:0", sys_root=root))
+
+            crypt_dir = root / "dev" / "block" / "253:1" / "dm"
+            crypt_dir.mkdir(parents=True)
+            (crypt_dir / "uuid").write_text("CRYPT-LUKS2-abc123\n")
+            self.assertTrue(bunker._has_dm_crypt("253:1", sys_root=root))
+
+            # LVM encima de LUKS: el dm-crypt aparece como slave.
+            upper = root / "dev" / "block" / "253:2"
+            (upper / "dm").mkdir(parents=True)
+            (upper / "dm" / "uuid").write_text("LVM-upper\n")
+            (upper / "slaves").mkdir()
+            (upper / "slaves" / "dm-1").mkdir()
+            class_dir = root / "class" / "block" / "dm-1"
+            class_dir.mkdir(parents=True)
+            (class_dir / "dev").write_text("253:1\n")
+            self.assertTrue(bunker._has_dm_crypt("253:2", sys_root=root))
+
+    def test_mountinfo_has_current_path(self):
+        entry = bunker.mount_info(Path.cwd())
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertTrue(entry.mount_point.is_absolute())
+        encrypted, description = bunker.encryption_status(Path.cwd())
+        self.assertIsInstance(encrypted, bool)
+        self.assertIn("(", description)
 
 
 class MiscTests(unittest.TestCase):

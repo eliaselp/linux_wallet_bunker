@@ -56,8 +56,9 @@ Es viable, pero al probarla contra el binario real aparecieron estos problemas:
 La contraseña **no se pasa por `argv` ni se escribe en disco**: se envía al RPC
 local, que escucha solo en `127.0.0.1`, en un puerto aleatorio y con
 autenticación HTTP Digest de credenciales aleatorias. El archivo de
-configuración del RPC vive en `/dev/shm` y se borra en cuanto el proceso arranca.
-Esto es más fuerte que un `--password-file` temporal.
+configuración del RPC se crea en `/dev/shm`, se pasa al hijo por un fd heredado
+y se desvincula antes de esperar el arranque. Esto es más fuerte que un
+`--password-file` temporal.
 
 La wallet sigue teniendo que descifrarse en memoria para operar. Eso es
 inevitable con cualquier motor Monero: no existe un modo de consultar saldo o
@@ -125,16 +126,26 @@ cp bunker.conf.example /media/bunker/data/bunker.conf
 $EDITOR /media/bunker/data/bunker.conf
 
 ./bunker.py --data-dir /media/bunker/data
+
+# Si el data-dir no existe todavía (volumen ya montado):
+./bunker.py --data-dir /media/bunker/data --init-data-dir
 ```
 
 Al arrancar:
 
-1. El script verifica que el data-dir esté en un volumen cifrado.
-2. Muestra las wallets encontradas.
-3. `n` crea una wallet nueva; pide nombre y contraseña (mínimo 12 caracteres).
-4. Al crearla, muestra las 25 palabras y pide confirmar tres al azar.
-5. Al abrir una wallet, pide la contraseña (3 intentos).
-6. El menú de la wallet muestra siempre saldo y saldo disponible:
+1. El script comprueba `/proc/self/mountinfo` y el uuid de device-mapper para
+   detectar dm-crypt real (no se fía de que exista `/dev/mapper`). Si no lo
+   detecta, avisa y exige confirmación. **Verifica tú mismo** con
+   `cryptsetup status` / `lsblk` antes de usar fondos.
+2. Exige que el data-dir exista, sea tuyo y tenga permisos `0700`. Si no existe,
+   usa `--init-data-dir` **solo después** de montar el volumen.
+3. Muestra las wallets encontradas.
+4. `n` crea una wallet nueva; pide nombre y contraseña (mínimo 12 caracteres).
+5. Al crearla, muestra las 25 palabras y pide confirmar tres al azar con la
+   pantalla ya limpia. Esto es una comprobación básica, **no** una prueba de que
+   hayas respaldado la semilla: haz además una restauración de prueba.
+6. Al abrir una wallet, pide la contraseña (3 intentos).
+7. El menú de la wallet muestra siempre saldo y saldo disponible:
 
 ```
   Wallet     : wallet_ahorro
@@ -160,8 +171,9 @@ estrecha, se muestra solo la dirección (válida para copiar).
 
 ### Enviar
 
-Pide dirección (acepta `monero:...` y quita el `?tx_amount=`), monto con hasta
-12 decimales, y prioridad:
+Pide dirección o URI `monero:...` (soporta `tx_amount` como valor por defecto y
+**rechaza** `tx_payment_id` para no enviar un pago incompleto), monto con hasta
+12 decimales (usa punto, no coma) y prioridad:
 
 - `1` baja (más barata, puede tardar)
 - `2` normal (recomendada)
@@ -177,7 +189,8 @@ Solo transmite si escribes exactamente `ENVIAR`.
 ```
 
 `--offline` no conecta a ningún nodo. Puedes ver dirección y saldo en caché,
-pero **no enviar**. Útil para una máquina air-gapped que solo recibe.
+pero **el envío está bloqueado** en la interfaz. Útil para una máquina
+air-gapped que solo recibe.
 
 ## Estructura de datos
 
@@ -188,7 +201,7 @@ data/
 ├── wallet_ahorro/
 │   ├── wallet_ahorro           # cache de la wallet (Monero)
 │   ├── wallet_ahorro.keys      # claves cifradas (Monero)
-│   └── meta.json               # red y fecha de creación
+│   └── meta.json               # red, fecha y seed_confirmed
 └── wallet_gastos/
     ├── wallet_gastos
     ├── wallet_gastos.keys
@@ -196,7 +209,8 @@ data/
 ```
 
 La semilla **no** se guarda en `meta.json` ni en ningún otro archivo del
-proyecto. `meta.json` solo contiene nombre, red y fecha de creación.
+proyecto. `meta.json` contiene nombre, red, fecha y un booleano
+`seed_confirmed` (si es `false`, la interfaz bloquea los envíos).
 
 ## Configuración
 
@@ -217,7 +231,7 @@ También puedes usar variables de entorno:
 
 - `BUNKER_DATA_DIR`, `BUNKER_CONFIG`
 - `BUNKER_NETWORK`, `BUNKER_DAEMON_ADDRESS`
-- `BUNKER_OFFLINE`, `BUNKER_NO_REFRESH`
+- `BUNKER_OFFLINE`, `BUNKER_NO_REFRESH`, `BUNKER_INIT_DATA_DIR`
 - `BUNKER_TRUSTED_DAEMON`, `BUNKER_ALLOW_UNENCRYPTED`
 - `BUNKER_REFRESH_TIMEOUT`, `BUNKER_STARTUP_TIMEOUT`
 - `BUNKER_RPC_BINARY`, `BUNKER_QRENCODE`
@@ -236,20 +250,39 @@ XMR reales. También existe `testnet` (puerto 28081).
 
 Resumen; el detalle está en [docs/SECURITY.md](docs/SECURITY.md):
 
-- Volumen cifrado obligatorio (el script avisa si no lo detecta).
-- Contraseña solo en memoria; nunca en `argv`, logs ni archivos.
-- RPC local con Digest, puerto aleatorio y credenciales aleatorias.
-- Configuración del RPC en `/dev/shm`, borrada al arrancar.
+- Detección de dm-crypt real (LUKS/VeraCrypt) vía `/proc/self/mountinfo` y
+  `/sys/dev/block/*/dm/uuid`; LVM sin cifrar ya **no** se confunde con LUKS.
+- Data-dir existente, propiedad del usuario y modo `0700`; no se crean
+  mountpoints accidentales.
+- Contraseña de wallet solo en memoria; nunca en `argv`, logs ni archivos.
+- RPC local con Digest, puerto aleatorio, credenciales aleatorias y sin IPv6.
+- Configuración del RPC en `/dev/shm` (sin fallback a `/tmp`), pasada por fd
+  heredado y desvinculada antes de esperar el arranque.
 - Sin `shell=True`; direcciones y montos se pasan como argumentos/JSON.
-- Semilla mostrada una vez y nunca escrita a disco.
-- Bloqueo de instancia para evitar dos procesos sobre la misma wallet.
+- Semilla mostrada una vez y nunca escrita a disco; `seed_confirmed` bloquea
+  envíos si el quiz no se completó.
+- Bloqueo de instancia (`flock` + `O_NOFOLLOW`) para evitar dos procesos sobre
+  la misma wallet.
 - Confirmación explícita (`ENVIAR`) antes de transmitir.
+- Core dumps desactivados y proceso marcado como no volcable/ptraceable.
+- La TUI exige una TTY real; no acepta `ENVIAR` ni imprime la semilla si la
+  salida está redirigida.
 
 **Límites importantes:** si el sistema operativo está comprometido (root,
 malware, keylogger), la seguridad del script no ayuda. La wallet se descifra en
 RAM; swap/hibernación sin cifrar, capturas de pantalla, historial del terminal o
-un nodo remoto pueden filtrar información. No uses esto con fondos que no
-puedas permitirte perder sin haber revisado el código y el modelo de amenaza.
+un nodo remoto pueden filtrar información.
+
+Además, **un proceso hostil del mismo usuario** puede leer archivos temporales
+durante la ventana de arranque, inspeccionar `/proc` o hablar con el RPC local:
+no hay aislamiento real entre procesos del mismo UID. El RPC usa HTTP plano en
+loopback (Digest solo autentica, no cifra), así que un proceso con
+`CAP_NET_RAW` podría capturar la contraseña o la semilla. Para un bunker serio,
+usa un usuario/VM dedicado para esta tarea y no ejecutes procesos no confiables
+en la misma sesión.
+
+No uses esto con fondos que no puedas permitirte perder sin haber revisado el
+código y el modelo de amenaza.
 
 ## Restaurar una wallet
 
@@ -265,6 +298,10 @@ Introduce las 25 palabras, la altura de restauración (o una fecha) y una
 contraseña nueva. Luego copia los archivos a `data/wallet_recuperada/` con el
 mismo nombre base (`wallet_recuperada` y `wallet_recuperada.keys`) y abre la
 carpeta con este script.
+
+**Haz una restauración de prueba antes de recibir fondos reales.** El quiz de
+tres palabras solo comprueba que copiaste algo; no demuestra que la semilla sea
+correcta ni que esté bien respaldada.
 
 ## Limitaciones / roadmap
 
