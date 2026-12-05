@@ -22,6 +22,6 @@ jobs:
       - name: Compilar
         run: python -m py_compile bunker.py tests/integration_monero.py
       - name: Sintaxis de scripts de despliegue
-        run: bash -n install-deps.sh deploy/setup-dedicated-user.sh deploy/run-bunker.sh deploy/bash_profile
+        run: bash -n uninstall.sh deploy/setup-dedicated-user.sh deploy/run-bunker.sh deploy/bash_profile
       - name: Tests unitarios
         run: python -m unittest discover -s tests -v

@@ -7,7 +7,7 @@ externas de Python) que organiza varias wallets de Monero en carpetas dentro de
 un volumen LUKS/VeraCrypt. La interfaz es el script; el motor es
 `monero-wallet-rpc`, el binario oficial del paquete Monero CLI.
 
-> **Estado: alpha (v0.4.0).** No está auditado. Pruébalo primero en `stagenet`
+> **Estado: alpha (v0.5.0).** No está auditado. Pruébalo primero en `stagenet`
 > y con cantidades pequeñas. Lee [docs/SECURITY.md](docs/SECURITY.md) antes de
 > usarlo con fondos reales. Cambios: [CHANGELOG.md](CHANGELOG.md).
 
@@ -90,11 +90,13 @@ exposición se controla y se documenta.
   0.17.2.0; usa la última 0.18.x disponible.
 - `qrencode` (opcional, para el QR).
 - `openssl` (para el TLS efímero del RPC local).
+- Un volumen cifrado (LUKS, VeraCrypt, gocryptfs, CryFS, etc.). El script
+  avisa y pide confirmación si detecta que `data/` no está cifrado.
 
 ### Instalación automática e idempotente
 
 ```bash
-./install-deps.sh
+./bunker.py --install-deps
 ```
 
 El instalador:
@@ -117,13 +119,22 @@ Si la descarga oficial va lenta, el instalador tiene un modo reproducible con
 el paquete de Ubuntu/Debian (puede ser una versión antigua de Monero):
 
 ```bash
-./install-deps.sh --from-apt
+./bunker.py --install-deps --from-apt
 ```
 
 Verifica siempre la firma/hash del binario oficial antes de usarlo con fondos
 reales.
-- Un volumen cifrado (LUKS, VeraCrypt, gocryptfs, CryFS, etc.). El script
-  avisa y pide confirmación si detecta que `data/` no está cifrado.
+
+Para deshacer **solo** lo que instaló el bootstrap de dependencias:
+
+```bash
+./uninstall.sh                 # usuario actual
+sudo ./uninstall.sh --system   # si se instaló en /opt y /usr/local
+./uninstall.sh --dry-run       # muestra qué haría
+./uninstall.sh --purge-cache   # borra también la caché de descargas
+```
+
+No borra wallets, `data/`, ni `qrencode`/`openssl` del sistema.
 
 ### Instalar dependencias del sistema
 
@@ -171,7 +182,7 @@ de montaje como `--data-dir`.
 git clone git@github.com:eliaselp/linux_wallet_bunker.git
 cd linux_wallet_bunker
 
-./install-deps.sh
+./bunker.py --install-deps
 
 # Configuración opcional
 cp bunker.conf.example /media/bunker/data/bunker.conf

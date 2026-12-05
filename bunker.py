@@ -41,10 +41,12 @@ import os
 import re
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import socket
 import ssl
+import tarfile
 import stat
 import subprocess
 import sys
@@ -76,7 +78,7 @@ except ImportError:  # pragma: no cover
 
 
 APP_NAME = "linux_wallet_bunker"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data"
 MIN_PASSWORD_LENGTH = 12
 ATOMIC_UNITS = decimal.Decimal(10) ** 12
@@ -84,6 +86,24 @@ MAX_PICONERO = (2**64) - 1  # uint64 de Monero
 NETWORKS = ("mainnet", "stagenet", "testnet")
 UNSIGNED_TX_KIND = "linux-wallet-bunker-unsigned"
 SIGNED_TX_KIND = "linux-wallet-bunker-signed"
+MONERO_DOWNLOAD_URL = "https://downloads.getmonero.org/cli/linux64"
+MONERO_APT_PACKAGES = (
+    "monero",
+    "libboost-chrono1.74.0",
+    "libboost-program-options1.74.0",
+    "libboost-filesystem1.74.0",
+    "libhidapi-libusb0",
+    "librandomx0",
+    "libunbound8",
+    "libnorm1",
+    "libpgm-5.3-0",
+    "libsodium23",
+    "libzmq5",
+    "libunwind8",
+)
+MONERO_BIN_NAMES = ("monero-wallet-rpc", "monero-wallet-cli", "monerod")
+PATH_MARKER_START = "# >>> linux-wallet-bunker PATH >>>"
+PATH_MARKER_END = "# <<< linux-wallet-bunker PATH <<<"
 DEFAULT_DAEMON_PORTS = {"mainnet": 18081, "stagenet": 38081, "testnet": 28081}
 WALLET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]+$")
@@ -281,6 +301,61 @@ La primera vez, copia bunker.conf.example a <data-dir>/bunker.conf.
         "--qrencode",
         metavar="PATH",
         help="Ruta o nombre de qrencode (defecto: qrencode).",
+    )
+    parser.add_argument(
+        "--install-deps",
+        action="store_true",
+        help="Instala de forma idempotente Python/qrencode/openssl/Monero CLI.",
+    )
+    parser.add_argument(
+        "--check-deps",
+        action="store_true",
+        help="Verifica las dependencias sin instalar nada.",
+    )
+    parser.add_argument(
+        "--uninstall-deps",
+        action="store_true",
+        help="Desinstala el Monero CLI local instalado por --install-deps.",
+    )
+    parser.add_argument(
+        "--from-apt",
+        action="store_true",
+        help="Con --install-deps: usa el paquete monero de Debian/Ubuntu (sin root).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Con --install-deps: reinstala aunque ya exista.",
+    )
+    parser.add_argument(
+        "--no-path",
+        action="store_true",
+        help="Con --install-deps: no modifica ~/.profile.",
+    )
+    parser.add_argument(
+        "--archive",
+        metavar="FILE",
+        help="Con --install-deps: usa un tarball de Monero CLI ya descargado.",
+    )
+    parser.add_argument(
+        "--purge-cache",
+        action="store_true",
+        help="Con --uninstall-deps: borra también la caché de descargas.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Muestra lo que haría --install-deps/--uninstall-deps.",
+    )
+    parser.add_argument(
+        "--user",
+        action="store_true",
+        help="Con --install-deps: fuerza instalación en el usuario actual.",
+    )
+    parser.add_argument(
+        "--system",
+        action="store_true",
+        help="Con --install-deps: instala en /opt y /usr/local (requiere root).",
     )
     parser.add_argument(
         "--version",
@@ -1141,7 +1216,7 @@ def resolve_binary(name_or_path: str, friendly_name: str) -> str:
     path = Path(name_or_path).expanduser()
     if path.is_file():
         return _check_binary_integrity(path, friendly_name)
-    # Instalación local de install-deps.sh (sin root).
+    # Instalación local de --install-deps (sin root).
     if "/" not in name_or_path:
         for base in (
             Path(__file__).resolve().parent / "bin",
@@ -1153,7 +1228,7 @@ def resolve_binary(name_or_path: str, friendly_name: str) -> str:
                 return _check_binary_integrity(candidate_path, friendly_name)
     raise DependencyError(
         f"No se encontró {friendly_name} ({name_or_path!r}). "
-        "Ejecuta ./install-deps.sh o instala el paquete oficial de Monero CLI "
+        "Ejecuta ./bunker.py --install-deps o instala el paquete oficial de Monero CLI "
         "y verifica su firma."
     )
 
@@ -3801,6 +3876,524 @@ def build_qr_command(qrencode: str, uri: str, mode: str = "UTF8") -> list[str]:
     return [qrencode, "-t", mode, "-m", "1", "-o", "-", uri]
 
 
+# ---------------------------------------------------------------------------
+# Bootstrap idempotente de dependencias (--install-deps/--uninstall-deps)
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class DepsPaths:
+    mode: str
+    prefix: Path
+    bin_dir: Path
+    cache_dir: Path
+    manifest: Path
+
+
+def _deps_paths(mode: str) -> DepsPaths:
+    if mode == "system":
+        prefix = Path(os.environ.get("BUNKER_DEPS_PREFIX", "/opt/linux-wallet-bunker-monero"))
+        bin_dir = Path(os.environ.get("BUNKER_DEPS_BIN_DIR", "/usr/local/bin"))
+        cache_dir = Path(os.environ.get("BUNKER_DEPS_CACHE", "/var/cache/linux-wallet-bunker"))
+        manifest = Path(
+            os.environ.get(
+                "BUNKER_DEPS_MANIFEST", "/etc/linux-wallet-bunker/install-deps.json"
+            )
+        )
+    else:
+        prefix = Path(
+            os.environ.get(
+                "BUNKER_DEPS_PREFIX",
+                str(Path.home() / ".local" / "opt" / "linux-wallet-bunker-monero"),
+            )
+        )
+        bin_dir = Path(
+            os.environ.get("BUNKER_DEPS_BIN_DIR", str(Path.home() / ".local" / "bin"))
+        )
+        cache_dir = Path(
+            os.environ.get(
+                "BUNKER_DEPS_CACHE", str(Path.home() / ".cache" / "linux-wallet-bunker")
+            )
+        )
+        manifest = Path(
+            os.environ.get(
+                "BUNKER_DEPS_MANIFEST",
+                str(
+                    Path.home()
+                    / ".local"
+                    / "share"
+                    / "linux-wallet-bunker"
+                    / "install-deps.json"
+                ),
+            )
+        )
+    return DepsPaths(mode, prefix, bin_dir, cache_dir, manifest)
+
+
+def _run_command(
+    command: list[Any],
+    dry_run: bool = False,
+    capture: bool = False,
+    cwd: Optional[Path] = None,
+) -> Optional[subprocess.CompletedProcess[str]]:
+    printable = " ".join(shlex.quote(str(part)) for part in command)
+    print(f"+ {printable}")
+    if dry_run:
+        return None
+    try:
+        return subprocess.run(
+            [str(part) for part in command],
+            check=True,
+            cwd=str(cwd) if cwd is not None else None,
+            text=True,
+            capture_output=capture,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()
+        raise BunkerError(
+            f"Falló: {printable}" + (f"\n{detail}" if detail else "")
+        ) from exc
+
+
+def _ensure_dep_command(
+    command: str, package: str, mode: str, dry_run: bool, optional: bool = False
+) -> bool:
+    if shutil.which(command):
+        return True
+    if mode == "system" and os.geteuid() == 0:
+        _run_command(["apt-get", "update", "-qq"], dry_run=dry_run)
+        _run_command(
+            ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", package],
+            dry_run=dry_run,
+        )
+        if shutil.which(command):
+            return True
+    if optional:
+        print(f"  [!] {command} no está instalado (opcional).")
+        return False
+    raise BunkerError(
+        f"Falta '{command}'. Instálalo con: sudo apt install {package}"
+    )
+
+
+def _dep_version(path: Path) -> Optional[str]:
+    try:
+        result = subprocess.run(
+            [str(path), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    output = (result.stdout or "") + (result.stderr or "")
+    line = next((item.strip() for item in output.splitlines() if item.strip()), "")
+    if result.returncode != 0 and not line:
+        return None
+    return line or None
+
+
+def _find_existing_monero(paths: DepsPaths) -> Optional[Path]:
+    candidates: list[Path] = []
+    env_binary = os.environ.get("BUNKER_RPC_BINARY")
+    if env_binary:
+        candidates.append(Path(env_binary).expanduser())
+    which = shutil.which("monero-wallet-rpc")
+    if which:
+        candidates.append(Path(which))
+    candidates.extend(
+        [
+            paths.bin_dir / "monero-wallet-rpc",
+            paths.prefix / "monero-wallet-rpc",
+            Path(__file__).resolve().parent / "bin" / "monero-wallet-rpc",
+        ]
+    )
+    home_prefix = str(Path.home().resolve())
+    for candidate in candidates:
+        if paths.mode == "system":
+            try:
+                if str(candidate.resolve()).startswith(home_prefix + os.sep):
+                    continue
+            except OSError:
+                pass
+        if candidate.is_file() and _dep_version(candidate):
+            return candidate
+    return None
+
+
+def _print_deps_check(paths: DepsPaths, monero: Optional[Path]) -> None:
+    print(f"Python:   {sys.version.split()[0]}")
+    openssl = shutil.which("openssl")
+    openssl_version = None
+    if openssl:
+        try:
+            result = subprocess.run(
+                [openssl, "version"], capture_output=True, text=True, timeout=10, check=False
+            )
+            openssl_version = (result.stdout or result.stderr or "").strip() or None
+        except (OSError, subprocess.SubprocessError):
+            openssl_version = None
+    print("OpenSSL:  " + (openssl_version or "FALTA (requerido para TLS)"))
+    qrencode = shutil.which("qrencode")
+    qrencode_version = _dep_version(Path(qrencode)) if qrencode else None
+    print("qrencode: " + (qrencode_version or "FALTA (opcional, sin QR)"))
+    if monero:
+        print(f"Monero:   {_dep_version(monero)} ({monero})")
+    else:
+        print("Monero:   FALTA monero-wallet-rpc")
+    print(f"Modo:     {paths.mode} (prefijo: {paths.prefix})")
+
+
+def _link_monero_bins(paths: DepsPaths) -> None:
+    paths.bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in MONERO_BIN_NAMES:
+        source = paths.prefix / name
+        if not source.is_file():
+            continue
+        destination = paths.bin_dir / name
+        if destination.exists() or destination.is_symlink():
+            if destination.is_symlink():
+                with contextlib.suppress(OSError):
+                    destination.unlink()
+            else:
+                print(f"  [!] {destination} existe y no es un symlink; no se toca.")
+                continue
+        with contextlib.suppress(OSError):
+            os.symlink(source, destination)
+        print(f"  {destination} -> {source}")
+
+
+def _ensure_user_path(paths: DepsPaths, dry_run: bool, no_path: bool) -> None:
+    if paths.mode != "user" or no_path:
+        return
+    if str(paths.bin_dir) in os.environ.get("PATH", "").split(os.pathsep):
+        return
+    profile = Path.home() / ".profile"
+    content = profile.read_text(encoding="utf-8") if profile.exists() else ""
+    if PATH_MARKER_START in content:
+        return
+    block = (
+        f"\n{PATH_MARKER_START}\n"
+        f'case ":$PATH:" in *":{paths.bin_dir}:"*) ;; '
+        f'*) export PATH="{paths.bin_dir}:$PATH" ;; esac\n'
+        f"{PATH_MARKER_END}\n"
+    )
+    print(f"+ añadir {paths.bin_dir} a {profile}")
+    if dry_run:
+        print(block)
+        return
+    with profile.open("a", encoding="utf-8") as handle:
+        handle.write(block)
+
+
+def _remove_user_path(paths: DepsPaths, dry_run: bool) -> None:
+    if paths.mode != "user":
+        return
+    profile = Path.home() / ".profile"
+    if not profile.exists():
+        return
+    lines = profile.read_text(encoding="utf-8").splitlines(keepends=True)
+    output: list[str] = []
+    inside = False
+    changed = False
+    for line in lines:
+        if line.strip() == PATH_MARKER_START:
+            inside = True
+            changed = True
+            continue
+        if line.strip() == PATH_MARKER_END:
+            inside = False
+            continue
+        if not inside:
+            output.append(line)
+    if changed and not dry_run:
+        profile.write_text("".join(output), encoding="utf-8")
+    print(f"+ limpiar PATH en {profile}")
+
+
+def _write_manifest(paths: DepsPaths, source: str, dry_run: bool) -> None:
+    payload = {
+        "mode": paths.mode,
+        "prefix": str(paths.prefix),
+        "bin_dir": str(paths.bin_dir),
+        "source": source,
+        "installed_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+    }
+    print(f"+ escribir manifiesto {paths.manifest}")
+    if dry_run:
+        return
+    paths.manifest.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(paths.manifest.parent, 0o700 if paths.mode == "user" else 0o755)
+    fd = os.open(paths.manifest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+
+
+def _install_tree(source: Path, prefix: Path, dry_run: bool) -> None:
+    print(f"+ instalar {source} en {prefix}")
+    if dry_run:
+        return
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    staging = prefix.with_name(prefix.name + ".new")
+    if staging.exists():
+        shutil.rmtree(staging)
+    shutil.copytree(source, staging)
+    if prefix.exists():
+        shutil.rmtree(prefix)
+    os.replace(staging, prefix)
+
+
+def _download_monero_archive(paths: DepsPaths, archive: Path, dry_run: bool) -> None:
+    if dry_run:
+        print(f"+ descargar/reutilizar Monero CLI en {archive}")
+        return
+    if archive.exists():
+        try:
+            with tarfile.open(archive, "r:bz2") as handle:
+                handle.getmembers()
+            print(f"  Reutilizando {archive}")
+            return
+        except (OSError, tarfile.TarError):
+            print(f"  [!] {archive} está corrupto; se borra.")
+            if not dry_run:
+                archive.unlink(missing_ok=True)
+    paths.cache_dir.mkdir(parents=True, exist_ok=True)
+    part = archive.with_name(archive.name + ".part")
+    command = [
+        "curl",
+        "-fL",
+        "--retry",
+        "5",
+        "--retry-delay",
+        "3",
+        "--continue-at",
+        "-",
+        "-o",
+        part,
+        MONERO_DOWNLOAD_URL,
+    ]
+    print(f"+ descargar Monero CLI oficial en {archive}")
+    if dry_run:
+        return
+    try:
+        _run_command(command)
+    except BunkerError:
+        part.unlink(missing_ok=True)
+        command = [
+            "curl",
+            "-fL",
+            "--retry",
+            "5",
+            "--retry-delay",
+            "3",
+            "-o",
+            part,
+            MONERO_DOWNLOAD_URL,
+        ]
+        _run_command(command)
+    os.replace(part, archive)
+
+
+def _extract_official(paths: DepsPaths, archive: Path, dry_run: bool) -> str:
+    if dry_run:
+        print(f"+ extraer {archive} en {paths.prefix}")
+        return "official"
+    temp_dir = Path(tempfile.mkdtemp(prefix="monero-extract-", dir=paths.cache_dir))
+    try:
+        with tarfile.open(archive, "r:bz2") as handle:
+            root = temp_dir.resolve()
+            for member in handle.getmembers():
+                target = (temp_dir / member.name).resolve()
+                if root not in target.parents and target != root:
+                    raise BunkerError("El tarball contiene una ruta insegura")
+            handle.extractall(temp_dir)
+        binary = next(temp_dir.rglob("monero-wallet-rpc"), None)
+        if binary is None:
+            raise BunkerError("No se encontró monero-wallet-rpc en el tarball")
+        source = binary.parent
+        if not _dep_version(source / "monero-wallet-rpc"):
+            raise BunkerError(
+                "El binario oficial no puede ejecutarse; faltan bibliotecas del sistema"
+            )
+        _install_tree(source, paths.prefix, dry_run=False)
+        return "official"
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _apt_wrapper(name: str) -> str:
+    return f"""#!/bin/sh
+SELF=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+HERE=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+export LD_LIBRARY_PATH="$HERE/usr/lib/x86_64-linux-gnu:$HERE/usr/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"
+exec "$HERE/usr/bin/{name}" "$@"
+"""
+
+
+def _install_from_apt(paths: DepsPaths, dry_run: bool) -> str:
+    apt_dir = paths.cache_dir / "apt"
+    if dry_run:
+        print(f"+ apt-get download {' '.join(MONERO_APT_PACKAGES)} en {apt_dir}")
+        print(f"+ dpkg-deb -x *.deb {paths.prefix}")
+        return "apt"
+    apt_dir.mkdir(parents=True, exist_ok=True)
+    packages = list(MONERO_APT_PACKAGES)
+    missing = [
+        package
+        for package in packages
+        if not list(apt_dir.glob(f"{package}_*.deb"))
+    ]
+    if missing:
+        _run_command(["apt-get", "download", *missing], cwd=apt_dir)
+    temp_dir = Path(tempfile.mkdtemp(prefix="monero-apt-", dir=paths.cache_dir))
+    try:
+        for deb in apt_dir.glob("*.deb"):
+            _run_command(["dpkg-deb", "-x", deb, temp_dir / "root"], capture=True)
+        source = temp_dir / "root" / "usr"
+        if not (source / "bin" / "monero-wallet-rpc").is_file():
+            raise BunkerError("El paquete monero no contiene monero-wallet-rpc")
+        staging = paths.prefix.with_name(paths.prefix.name + ".new")
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True)
+        shutil.copytree(source, staging / "usr")
+        for name in MONERO_BIN_NAMES:
+            if (staging / "usr" / "bin" / name).is_file():
+                wrapper = staging / name
+                wrapper.write_text(_apt_wrapper(name), encoding="utf-8")
+                os.chmod(wrapper, 0o755)
+        if paths.prefix.exists():
+            shutil.rmtree(paths.prefix)
+        os.replace(staging, paths.prefix)
+        return "apt"
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _install_deps(args: argparse.Namespace, ui: UI) -> int:
+    if args.user and args.system:
+        raise BunkerError("Usa solo uno de --user/--system")
+    mode = "system" if args.system else "user" if args.user else (
+        "system" if os.geteuid() == 0 else "user"
+    )
+    if mode == "system" and os.geteuid() != 0 and not args.dry_run:
+        raise BunkerError("--system requiere root")
+    paths = _deps_paths(mode)
+
+    _ensure_dep_command("openssl", "openssl", mode, args.dry_run)
+    _ensure_dep_command("qrencode", "qrencode", mode, args.dry_run, optional=True)
+    if args.from_apt:
+        _ensure_dep_command("apt-get", "apt", mode, args.dry_run)
+        _ensure_dep_command("dpkg-deb", "dpkg", mode, args.dry_run)
+    else:
+        _ensure_dep_command("curl", "curl", mode, args.dry_run)
+
+    existing = _find_existing_monero(paths)
+    if existing and not args.force:
+        print(f"monero-wallet-rpc ya funciona: {existing}")
+        _print_deps_check(paths, existing)
+        _ensure_user_path(paths, args.dry_run, args.no_path)
+        return 0
+
+    if args.archive and args.from_apt:
+        raise BunkerError("--archive no se combina con --from-apt")
+    if args.archive:
+        archive = Path(args.archive).expanduser()
+        if not archive.is_file():
+            raise BunkerError(f"No existe el archivo: {archive}")
+    else:
+        archive = paths.cache_dir / "monero-linux-x64.tar.bz2"
+
+    print(f"Instalando Monero CLI ({mode})...")
+    if args.from_apt:
+        source = _install_from_apt(paths, args.dry_run)
+    else:
+        _download_monero_archive(paths, archive, args.dry_run)
+        source = _extract_official(paths, archive, args.dry_run)
+
+    if not args.dry_run:
+        _link_monero_bins(paths)
+        installed = paths.prefix / "monero-wallet-rpc"
+        if not _dep_version(installed):
+            ldd = subprocess.run(
+                ["ldd", str(paths.prefix / "usr" / "bin" / "monero-wallet-rpc")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            missing = [
+                line.strip()
+                for line in (ldd.stdout or "").splitlines()
+                if "not found" in line
+            ]
+            detail = "\n".join(missing)
+            raise BunkerError(
+                "monero-wallet-rpc no puede ejecutarse; faltan bibliotecas."
+                + (f"\n{detail}" if detail else "")
+            )
+        _ensure_user_path(paths, dry_run=False, no_path=args.no_path)
+        _write_manifest(paths, source, dry_run=False)
+        print(f"Instalado: {_dep_version(installed)}")
+        print(f"Symlink:   {paths.bin_dir / 'monero-wallet-rpc'}")
+        _print_deps_check(paths, installed)
+        print("Listo. Prueba: ./bunker.py --allow-unencrypted")
+    return 0
+
+
+def _check_deps(args: argparse.Namespace) -> int:
+    mode = "system" if args.system else "user" if args.user else (
+        "system" if os.geteuid() == 0 else "user"
+    )
+    paths = _deps_paths(mode)
+    existing = _find_existing_monero(paths)
+    _print_deps_check(paths, existing)
+    return 0 if existing and shutil.which("openssl") else 1
+
+
+def _uninstall_deps(args: argparse.Namespace, ui: UI) -> int:
+    if args.user and args.system:
+        raise BunkerError("Usa solo uno de --user/--system")
+    mode = "system" if args.system else "user" if args.user else (
+        "system" if os.geteuid() == 0 else "user"
+    )
+    if mode == "system" and os.geteuid() != 0 and not args.dry_run:
+        raise BunkerError("--system requiere root")
+    paths = _deps_paths(mode)
+
+    print(f"Desinstalando Monero CLI local ({mode})...")
+    for name in MONERO_BIN_NAMES:
+        destination = paths.bin_dir / name
+        if destination.is_symlink():
+            target = destination.resolve()
+            if target == (paths.prefix / name).resolve() or paths.prefix in target.parents:
+                print(f"+ rm {destination}")
+                if not args.dry_run:
+                    destination.unlink(missing_ok=True)
+    if paths.prefix.exists():
+        print(f"+ rm -rf {paths.prefix}")
+        if not args.dry_run:
+            shutil.rmtree(paths.prefix)
+    else:
+        print(f"  {paths.prefix} no existe; nada que borrar")
+    _remove_user_path(paths, args.dry_run)
+    if args.purge_cache and paths.cache_dir.exists():
+        print(f"+ rm -rf {paths.cache_dir}")
+        if not args.dry_run:
+            shutil.rmtree(paths.cache_dir)
+    if paths.manifest.exists():
+        print(f"+ rm {paths.manifest}")
+        if not args.dry_run:
+            paths.manifest.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                if not any(paths.manifest.parent.iterdir()):
+                    paths.manifest.parent.rmdir()
+    print("No se tocan wallets, data-dir ni paquetes del sistema (qrencode/openssl).")
+    return 0
+
+
 def _install_signal_handlers() -> None:
     def handler(signum: int, frame: Any) -> None:
         raise KeyboardInterrupt
@@ -3833,6 +4426,22 @@ def _daemon_is_loopback(address: str) -> bool:
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     ui = UI()
+
+    if args.install_deps or args.check_deps or args.uninstall_deps:
+        try:
+            if args.check_deps:
+                return _check_deps(args)
+            if args.uninstall_deps:
+                return _uninstall_deps(args, ui)
+            return _install_deps(args, ui)
+        except (BunkerError, OSError) as exc:
+            ui.error(str(exc))
+            return 1
+        except KeyboardInterrupt:
+            print()
+            ui.warn("Instalación interrumpida.")
+            return 130
+
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         ui.error(
             "Linux Wallet Bunker requiere una terminal interactiva (TTY). "

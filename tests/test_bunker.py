@@ -557,6 +557,30 @@ class RPCParamsTests(unittest.TestCase):
         self.assertTrue(calls[1][1]["pool"])
 
 
+class InstallerTests(unittest.TestCase):
+    def test_paths(self):
+        user = bunker._deps_paths("user")
+        self.assertTrue(str(user.prefix).startswith(str(Path.home())))
+        self.assertEqual(user.bin_dir, Path.home() / ".local" / "bin")
+        system = bunker._deps_paths("system")
+        self.assertEqual(system.prefix, Path("/opt/linux-wallet-bunker-monero"))
+        self.assertEqual(system.bin_dir, Path("/usr/local/bin"))
+
+    def test_wrapper_resolves_symlink(self):
+        wrapper = bunker._apt_wrapper("monero-wallet-rpc")
+        self.assertIn("readlink -f", wrapper)
+        self.assertIn("LD_LIBRARY_PATH", wrapper)
+
+    def test_install_flags_parse(self):
+        args = bunker.parse_args(
+            ["--install-deps", "--from-apt", "--no-path", "--user"]
+        )
+        self.assertTrue(args.install_deps)
+        self.assertTrue(args.from_apt)
+        self.assertTrue(args.no_path)
+        self.assertTrue(args.user)
+
+
 class MiscTests(unittest.TestCase):
     def test_qr_command(self):
         command = bunker.build_qr_command("/usr/bin/qrencode", "monero:abc")

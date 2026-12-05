@@ -3,6 +3,24 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado semántico.
 
+## [0.5.0] — 2026-12-05
+
+### Añadido
+
+- El bootstrap idempotente de dependencias vive ahora en `bunker.py`:
+  `--install-deps`, `--check-deps`, `--uninstall-deps`, con `--user`/`--system`,
+  `--from-apt`, `--archive`, `--force`, `--dry-run`, `--no-path` y
+  `--purge-cache`.
+- `uninstall.sh`: espejo inverso de la instalación de dependencias. No borra
+  wallets, `data/` ni paquetes del sistema; `--purge-cache` es explícito.
+- Manifiesto de instalación en `~/.local/share/...` o
+  `/etc/linux-wallet-bunker/...` para una desinstalación segura e idempotente.
+- `bunker.py` detecta la instalación local de Monero sin depender de `PATH`.
+
+### Eliminado
+
+- `install-deps.sh` (su lógica quedó embebida en `bunker.py`).
+
 ## [0.4.0] — 2026-12-05
 
 ### Añadido
@@ -17,7 +35,7 @@ Versionado semántico.
 - `outbox/` para archivos de transacción; validación de symlinks/tamaño.
 - `install-deps.sh` idempotente: detecta dependencias, instala Monero CLI
   oficial root/user, reutiliza descargas y no duplica `PATH`; fallback
-  `--from-apt` para redes lentas.
+  `--from-apt` para redes lentas. (Movido a `bunker.py` en 0.5.0.)
 - Tests de watch-only, archivos de transacción, parámetros RPC y configuración
   del nodo.
 
