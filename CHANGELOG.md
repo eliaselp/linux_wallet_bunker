@@ -15,6 +15,9 @@ Versionado semántico.
 - **Nodo TLS/auth/proxy**: `daemon_ssl`, CA/fingerprints, `daemon_login` y
   proxy SOCKS para Tor; se pasan a `monero-wallet-rpc`.
 - `outbox/` para archivos de transacción; validación de symlinks/tamaño.
+- `install-deps.sh` idempotente: detecta dependencias, instala Monero CLI
+  oficial root/user, reutiliza descargas y no duplica `PATH`; fallback
+  `--from-apt` para redes lentas.
 - Tests de watch-only, archivos de transacción, parámetros RPC y configuración
   del nodo.
 

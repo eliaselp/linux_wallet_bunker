@@ -1141,9 +1141,20 @@ def resolve_binary(name_or_path: str, friendly_name: str) -> str:
     path = Path(name_or_path).expanduser()
     if path.is_file():
         return _check_binary_integrity(path, friendly_name)
+    # Instalación local de install-deps.sh (sin root).
+    if "/" not in name_or_path:
+        for base in (
+            Path(__file__).resolve().parent / "bin",
+            Path.home() / ".local" / "opt" / "linux-wallet-bunker-monero",
+            Path.home() / ".local" / "bin",
+        ):
+            candidate_path = base / name_or_path
+            if candidate_path.is_file():
+                return _check_binary_integrity(candidate_path, friendly_name)
     raise DependencyError(
         f"No se encontró {friendly_name} ({name_or_path!r}). "
-        "Instala el paquete oficial de Monero CLI y verifica su firma."
+        "Ejecuta ./install-deps.sh o instala el paquete oficial de Monero CLI "
+        "y verifica su firma."
     )
 
 

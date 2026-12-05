@@ -90,6 +90,38 @@ exposición se controla y se documenta.
   0.17.2.0; usa la última 0.18.x disponible.
 - `qrencode` (opcional, para el QR).
 - `openssl` (para el TLS efímero del RPC local).
+
+### Instalación automática e idempotente
+
+```bash
+./install-deps.sh
+```
+
+El instalador:
+
+- detecta si `monero-wallet-rpc`, `openssl` y `qrencode` ya funcionan y no
+  reinstala nada;
+- como root, instala dependencias del sistema y Monero CLI oficial en `/opt`;
+- sin root, descarga Monero CLI oficial en `~/.local/opt` y crea symlinks en
+  `~/.local/bin` (sin usar `sudo`);
+- reutiliza el tarball/debs ya descargados y no duplica líneas de `PATH`.
+
+Para desarrollo, el `data/` del repo está en ext4 y el aviso de volumen no
+cifrado es esperado; usa `--allow-unencrypted` **solo** con datos de prueba:
+
+```bash
+./bunker.py --allow-unencrypted
+```
+
+Si la descarga oficial va lenta, el instalador tiene un modo reproducible con
+el paquete de Ubuntu/Debian (puede ser una versión antigua de Monero):
+
+```bash
+./install-deps.sh --from-apt
+```
+
+Verifica siempre la firma/hash del binario oficial antes de usarlo con fondos
+reales.
 - Un volumen cifrado (LUKS, VeraCrypt, gocryptfs, CryFS, etc.). El script
   avisa y pide confirmación si detecta que `data/` no está cifrado.
 
@@ -138,6 +170,8 @@ de montaje como `--data-dir`.
 ```bash
 git clone git@github.com:eliaselp/linux_wallet_bunker.git
 cd linux_wallet_bunker
+
+./install-deps.sh
 
 # Configuración opcional
 cp bunker.conf.example /media/bunker/data/bunker.conf

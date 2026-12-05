@@ -32,3 +32,6 @@ core.*
 *.swp
 *.swo
 *~
+
+# Instalación local de dependencias
+bin/
