@@ -3,6 +3,22 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado semántico.
 
+## [0.7.0] — 2026-12-05
+
+### Añadido
+
+- Limpieza de pantalla con el comando `clear` (fallback ANSI), sin saltos de
+  línea.
+- Cancelación con `Esc` en menús, formularios, contraseñas, semilla y pausas:
+  vuelve a la pantalla anterior; en el menú principal cierra la aplicación.
+- Entrada de línea propia con edición básica (Backspace, Ctrl+U) y detección de
+  `Esc`, usada por `ask`, `secret` y `pause`.
+
+### Corregido
+
+- El ratón y las flechas siguen funcionando tras los cambios de entrada.
+- El perfil AppArmor permite `/usr/bin/clear` y terminfo para la limpieza.
+
 ## [0.6.0] — 2026-12-05
 
 ### Añadido

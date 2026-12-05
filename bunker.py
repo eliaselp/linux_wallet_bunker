@@ -80,7 +80,7 @@ except ImportError:  # pragma: no cover
 
 
 APP_NAME = "linux_wallet_bunker"
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data"
 MIN_PASSWORD_LENGTH = 12
 ATOMIC_UNITS = decimal.Decimal(10) ** 12
@@ -701,6 +701,28 @@ def load_settings(args: argparse.Namespace) -> Settings:
 # ---------------------------------------------------------------------------
 
 
+def clear_screen() -> None:
+    """Limpia con el comando clear; si no existe, usa ANSI."""
+    if not sys.stdout.isatty():
+        return
+    clear_cmd = shutil.which("clear")
+    if clear_cmd:
+        try:
+            result = subprocess.run(
+                [clear_cmd],
+                stdout=sys.stdout,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if result.returncode == 0:
+                sys.stdout.flush()
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.flush()
+
+
 class UI:
     def __init__(self, color: Optional[bool] = None):
         if color is None:
@@ -726,9 +748,7 @@ class UI:
         return self._paint("36", text)
 
     def clear(self) -> None:
-        if sys.stdout.isatty():
-            sys.stdout.write("\033[2J\033[H")
-            sys.stdout.flush()
+        clear_screen()
 
     def banner(self) -> None:
         print(self.cyan("=" * 64))
@@ -752,11 +772,81 @@ class UI:
     def error(self, text: str) -> None:
         print(f"  {self.red('[x]')} {text}", file=sys.stderr)
 
-    def ask(self, prompt: str, strip: bool = True) -> str:
+    def _read_line(self, prompt: str, hidden: bool = False) -> str:
+        """Línea editable con cancelación por Esc en terminal TTY."""
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            if hidden:
+                try:
+                    return getpass.getpass(prompt)
+                except EOFError as exc:
+                    raise UserCancelled("Entrada terminada (EOF)") from exc
+            try:
+                return input(prompt)
+            except EOFError as exc:
+                raise UserCancelled("Entrada terminada (EOF)") from exc
+
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        buffer: list[str] = []
         try:
-            value = input(prompt)
-        except EOFError as exc:
-            raise UserCancelled("Entrada terminada (EOF)") from exc
+            tty.setcbreak(fd)
+            sys.stdout.write(prompt)
+            sys.stdout.flush()
+            while True:
+                raw = os.read(fd, 1)
+                if not raw:
+                    raise UserCancelled("Entrada terminada (EOF)")
+                if raw in (b"\r", b"\n"):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    return "".join(buffer)
+                if raw == b"\x1b":
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    raise UserCancelled("Cancelado con Esc")
+                if raw in (b"\x7f", b"\x08"):
+                    if buffer:
+                        buffer.pop()
+                        sys.stdout.write("\b \b")
+                        sys.stdout.flush()
+                    continue
+                if raw == b"\x15":  # Ctrl+U
+                    shown = len(buffer)
+                    sys.stdout.write("\r" + " " * (len(prompt) + shown) + "\r")
+                    sys.stdout.write(prompt)
+                    sys.stdout.flush()
+                    buffer.clear()
+                    continue
+                if raw == b"\x03":  # Ctrl+C si ISIG está desactivado
+                    raise KeyboardInterrupt
+                if raw[0] < 0x20:
+                    continue
+                if raw[0] >= 0x80:
+                    if raw[0] & 0xE0 == 0xC0:
+                        needed = 2
+                    elif raw[0] & 0xF0 == 0xE0:
+                        needed = 3
+                    elif raw[0] & 0xF8 == 0xF0:
+                        needed = 4
+                    else:
+                        continue
+                    while len(raw) < needed:
+                        extra = os.read(fd, 1)
+                        if not extra:
+                            break
+                        raw += extra
+                try:
+                    char = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                buffer.append(char)
+                sys.stdout.write("*" if hidden else char)
+                sys.stdout.flush()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    def ask(self, prompt: str, strip: bool = True) -> str:
+        value = self._read_line(prompt, hidden=False)
         return value.strip() if strip else value
 
     def ask_timeout(self, prompt: str, timeout: Optional[int]) -> Optional[str]:
@@ -781,16 +871,10 @@ class UI:
         return line.strip()
 
     def secret(self, prompt: str) -> str:
-        try:
-            return getpass.getpass(prompt)
-        except EOFError as exc:
-            raise UserCancelled("Entrada terminada (EOF)") from exc
+        return self._read_line(prompt, hidden=True)
 
     def pause(self, message: str = "Pulsa Enter para continuar...") -> None:
-        try:
-            input(message)
-        except EOFError as exc:
-            raise UserCancelled("Entrada terminada (EOF)") from exc
+        self._read_line(message, hidden=False)
 
 
 @contextlib.contextmanager
@@ -952,7 +1036,8 @@ def _menu_draw(
         default_footer += f" · bloqueo {timeout}s"
     out.append(box_line("  " + (footer or default_footer)))
     out.append("╚" + "═" * inner + "╝")
-    sys.stdout.write("\033[2J\033[H" + "\n".join(out) + "\n")
+    clear_screen()
+    sys.stdout.write("\n".join(out) + "\n")
     sys.stdout.flush()
     return rows
 
@@ -4069,46 +4154,49 @@ def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
                     "deberás introducir la contraseña de nuevo."
                 )
                 break
-            if choice == "close":
-                break
-            if choice == "receive":
-                show_receive(ui, settings, address)
-                ui.pause()
-            elif choice == "send":
-                if settings.offline:
-                    ui.warn("Modo offline: el envío está bloqueado.")
+            try:
+                if choice == "close":
+                    break
+                if choice == "receive":
+                    show_receive(ui, settings, address)
                     ui.pause()
-                    continue
-                sent = show_send(ui, settings, rpc, wallet, balance)
-                if sent:
-                    try:
-                        balance = rpc.get_balance()
-                        height = rpc.get_height()
-                        refreshed_at = None
-                    except BunkerError:
-                        pass
-            elif choice == "prepare":
-                show_prepare_unsigned(ui, settings, rpc, wallet, balance)
-            elif choice == "sign":
-                sign_transaction_file(ui, settings, rpc, wallet)
-            elif choice == "submit":
-                if submit_signed_transaction(ui, settings, rpc, wallet):
-                    try:
-                        balance = rpc.get_balance()
-                        height = rpc.get_height()
-                        refreshed_at = None
-                    except BunkerError:
-                        pass
-            elif choice == "refresh":
-                refreshed = refresh_session(settings, ui, rpc, show_message=True)
-                if refreshed is not None:
-                    balance, height, fresh = refreshed
-                    refreshed_at = (
-                        _dt.datetime.now().strftime("%H:%M:%S") if fresh else None
-                    )
-                ui.pause()
-            elif choice == "history":
-                show_history(ui, rpc, height)
+                elif choice == "send":
+                    if settings.offline:
+                        ui.warn("Modo offline: el envío está bloqueado.")
+                        ui.pause()
+                        continue
+                    sent = show_send(ui, settings, rpc, wallet, balance)
+                    if sent:
+                        try:
+                            balance = rpc.get_balance()
+                            height = rpc.get_height()
+                            refreshed_at = None
+                        except BunkerError:
+                            pass
+                elif choice == "prepare":
+                    show_prepare_unsigned(ui, settings, rpc, wallet, balance)
+                elif choice == "sign":
+                    sign_transaction_file(ui, settings, rpc, wallet)
+                elif choice == "submit":
+                    if submit_signed_transaction(ui, settings, rpc, wallet):
+                        try:
+                            balance = rpc.get_balance()
+                            height = rpc.get_height()
+                            refreshed_at = None
+                        except BunkerError:
+                            pass
+                elif choice == "refresh":
+                    refreshed = refresh_session(settings, ui, rpc, show_message=True)
+                    if refreshed is not None:
+                        balance, height, fresh = refreshed
+                        refreshed_at = (
+                            _dt.datetime.now().strftime("%H:%M:%S") if fresh else None
+                        )
+                    ui.pause()
+                elif choice == "history":
+                    show_history(ui, rpc, height)
+            except UserCancelled:
+                continue
     finally:
         if rpc is not None:
             with spinner("Cerrando wallet..."):
@@ -4186,17 +4274,20 @@ def wallet_menu(settings: Settings, ui: UI) -> None:
             return
         if action == "reload":
             continue
-        if action == "create":
-            create_wallet_flow(settings, ui)
+        try:
+            if action == "create":
+                create_wallet_flow(settings, ui)
+                continue
+            if action == "restore":
+                restore_wallet_flow(settings, ui)
+                continue
+            if action == "watch":
+                create_watch_only_flow(settings, ui)
+                continue
+            if action == "open" and isinstance(wallet, Wallet):
+                wallet_session(settings, ui, wallet)
+        except UserCancelled:
             continue
-        if action == "restore":
-            restore_wallet_flow(settings, ui)
-            continue
-        if action == "watch":
-            create_watch_only_flow(settings, ui)
-            continue
-        if action == "open" and isinstance(wallet, Wallet):
-            wallet_session(settings, ui, wallet)
 
 
 # ---------------------------------------------------------------------------

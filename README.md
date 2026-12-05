@@ -7,7 +7,7 @@ externas de Python) que organiza varias wallets de Monero en carpetas dentro de
 un volumen LUKS/VeraCrypt. La interfaz es el script; el motor es
 `monero-wallet-rpc`, el binario oficial del paquete Monero CLI.
 
-> **Estado: alpha (v0.6.0).** No está auditado. Pruébalo primero en `stagenet`
+> **Estado: alpha (v0.7.0).** No está auditado. Pruébalo primero en `stagenet`
 > y con cantidades pequeñas. Lee [docs/SECURITY.md](docs/SECURITY.md) antes de
 > usarlo con fondos reales. Cambios: [CHANGELOG.md](CHANGELOG.md).
 
@@ -248,11 +248,16 @@ opción seleccionada resaltada:
 - **Ratón**: clic izquierdo sobre una opción para seleccionarla/activarla;
   rueda para mover.
 - `q` o `Esc`: salir/cerrar.
+- `Esc` en cualquier formulario o pausa: cancela la operación y vuelve a la
+  pantalla anterior (menú de sesión o menú de wallets). En el menú principal,
+  `Esc` cierra la aplicación.
 
-Los formularios que reciben datos sensibles (contraseña, semilla, dirección,
-monto) siguen siendo entrada de texto; la confirmación de envío sigue exigiendo
-escribir `ENVIAR` como control de seguridad. Si la terminal no es interactiva,
-se usa el modo numerado de respaldo.
+La limpieza de pantalla usa el comando **`clear`** (con fallback ANSI si no
+está disponible), en lugar de imprimir saltos de línea. Los formularios que
+reciben datos sensibles (contraseña, semilla, dirección, monto) siguen siendo
+entrada de texto; la confirmación de envío sigue exigiendo escribir `ENVIAR`
+como control de seguridad. Si la terminal no es interactiva, se usa el modo
+numerado de respaldo.
 
 ### Recibir
 
