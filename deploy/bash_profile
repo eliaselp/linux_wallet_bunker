@@ -1,0 +1,6 @@
+# Lanzador automático de Linux Wallet Bunker en la VT dedicada (tty3).
+# Se instala como ~/.bash_profile del usuario bunker.
+if [ "$(tty 2>/dev/null)" = "/dev/tty3" ] && [ -z "${BUNKER_TTY_STARTED:-}" ]; then
+  export BUNKER_TTY_STARTED=1
+  exec /usr/local/bin/linux-wallet-bunker
+fi

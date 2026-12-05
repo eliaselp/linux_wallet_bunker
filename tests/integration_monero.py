@@ -51,25 +51,38 @@ def main() -> int:
         original.mkdir(mode=0o700)
         password = "testpass123456"
 
-        print("[1/5] Creando wallet con TLS...")
+        print("[1/6] Creando wallet con TLS...")
         rpc = bunker.MoneroRPC(settings, original, "original")
         rpc.start()
         rpc.create_wallet("original", password)
         seed = rpc.query_seed()
+        view_key = rpc.query_view_key()
         address = rpc.get_address()
         validation = rpc.validate_address(address)
         assert validation.get("valid"), validation
         rpc.close()
         print("      address:", address)
 
-        print("[2/5] Abriendo la wallet de nuevo...")
+        print("[2/6] Creando watch-only desde dirección + view key...")
+        watch = base / "watch"
+        watch.mkdir(mode=0o700)
+        rpc = bunker.MoneroRPC(settings, watch, "watch")
+        rpc.start()
+        result = rpc.generate_from_keys(
+            "watch", password, address, view_key, restore_height=0, language="English"
+        )
+        assert result.get("address") == address, result
+        assert rpc.get_address() == address
+        rpc.close()
+
+        print("[3/6] Abriendo la wallet de nuevo...")
         rpc = bunker.MoneroRPC(settings, original, "original")
         rpc.start()
         rpc.open_wallet("original", password)
         assert rpc.get_address() == address
         rpc.close()
 
-        print("[3/5] Restaurando desde la semilla...")
+        print("[4/6] Restaurando desde la semilla...")
         restored = base / "restored"
         restored.mkdir(mode=0o700)
         rpc = bunker.MoneroRPC(settings, restored, "restored")
@@ -81,7 +94,7 @@ def main() -> int:
         assert rpc.get_address() == address
         rpc.close()
 
-        print("[4/5] Historial vacío...")
+        print("[5/6] Historial vacío...")
         rpc = bunker.MoneroRPC(settings, original, "original")
         rpc.start()
         rpc.open_wallet("original", password)
@@ -91,7 +104,7 @@ def main() -> int:
             print("      get_transfers no disponible en modo offline (esperado)")
         rpc.close()
 
-        print("[5/5] OK: creación, apertura, validación y restauración coinciden.")
+        print("[6/6] OK: creación, watch-only, apertura, validación y restauración coinciden.")
         return 0
     finally:
         shutil.rmtree(base, ignore_errors=True)

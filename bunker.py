@@ -76,12 +76,14 @@ except ImportError:  # pragma: no cover
 
 
 APP_NAME = "linux_wallet_bunker"
-VERSION = "0.2.0"
+VERSION = "0.4.0"
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data"
 MIN_PASSWORD_LENGTH = 12
 ATOMIC_UNITS = decimal.Decimal(10) ** 12
 MAX_PICONERO = (2**64) - 1  # uint64 de Monero
 NETWORKS = ("mainnet", "stagenet", "testnet")
+UNSIGNED_TX_KIND = "linux-wallet-bunker-unsigned"
+SIGNED_TX_KIND = "linux-wallet-bunker-signed"
 DEFAULT_DAEMON_PORTS = {"mainnet": 18081, "stagenet": 38081, "testnet": 28081}
 WALLET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]+$")
@@ -149,6 +151,11 @@ class Settings:
     startup_timeout: int = 120
     idle_timeout: int = 300
     rpc_tls: bool = True
+    daemon_ssl: str = "autodetect"
+    daemon_ssl_ca: Optional[str] = None
+    daemon_ssl_fingerprints: Optional[str] = None
+    daemon_login: Optional[str] = None
+    proxy: Optional[str] = None
     rpc_binary: str = "monero-wallet-rpc"
     qrencode_binary: str = "qrencode"
     openssl_binary: str = "openssl"
@@ -191,6 +198,26 @@ La primera vez, copia bunker.conf.example a <data-dir>/bunker.conf.
         "--daemon-address",
         metavar="HOST:PORT",
         help="Nodo monerod, por ejemplo 127.0.0.1:18081.",
+    )
+    parser.add_argument(
+        "--daemon-ssl",
+        choices=("autodetect", "enabled", "disabled"),
+        help="TLS hacia monerod (defecto: autodetect).",
+    )
+    parser.add_argument(
+        "--daemon-ca",
+        metavar="FILE",
+        help="CA/certificado PEM para verificar el monerod TLS.",
+    )
+    parser.add_argument(
+        "--daemon-fingerprint",
+        metavar="SHA1",
+        help="Fingerprint(s) SHA-1 permitidos para el monerod TLS (separados por comas).",
+    )
+    parser.add_argument(
+        "--proxy",
+        metavar="URL",
+        help="Proxy SOCKS para el nodo, por ejemplo socks5://127.0.0.1:9050 (Tor).",
     )
     parser.add_argument(
         "--trusted-daemon",
@@ -300,6 +327,29 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     if value is None or value.strip() == "":
         return default
     return _parse_int(value, default, minimum, maximum, name)
+
+
+def daemon_config_lines(settings: Settings) -> list[str]:
+    if settings.offline:
+        return ["offline=1"]
+    if not settings.daemon_address:
+        raise ConfigError("Falta daemon_address")
+    lines = [f"daemon-address={settings.daemon_address}"]
+    if settings.daemon_ssl != "autodetect":
+        lines.append(f"daemon-ssl={settings.daemon_ssl}")
+    if settings.daemon_ssl_ca:
+        lines.append(f"daemon-ssl-ca-certificates={settings.daemon_ssl_ca}")
+    if settings.daemon_ssl_fingerprints:
+        lines.append(
+            f"daemon-ssl-allowed-fingerprints={settings.daemon_ssl_fingerprints}"
+        )
+    if settings.daemon_login:
+        lines.append(f"daemon-login={settings.daemon_login}")
+    if settings.proxy:
+        lines.append(f"proxy={settings.proxy}")
+    if settings.trusted_daemon:
+        lines.append("trusted-daemon=1")
+    return lines
 
 
 def normalize_daemon_address(value: str, network: str) -> str:
@@ -427,6 +477,18 @@ def load_settings(args: argparse.Namespace) -> Settings:
             )
             if section.get("rpc_tls") is not None:
                 settings.rpc_tls = _parse_bool(section.get("rpc_tls"))
+            if section.get("daemon_ssl"):
+                settings.daemon_ssl = section.get("daemon_ssl", "").strip().lower()
+            if section.get("daemon_ssl_ca"):
+                settings.daemon_ssl_ca = section.get("daemon_ssl_ca", "").strip()
+            if section.get("daemon_ssl_fingerprints"):
+                settings.daemon_ssl_fingerprints = section.get(
+                    "daemon_ssl_fingerprints", ""
+                ).strip()
+            if section.get("daemon_login"):
+                settings.daemon_login = section.get("daemon_login", "").strip()
+            if section.get("proxy"):
+                settings.proxy = section.get("proxy", "").strip()
             settings.rpc_binary = (
                 section.get("monero_wallet_rpc", settings.rpc_binary).strip()
                 or settings.rpc_binary
@@ -463,6 +525,18 @@ def load_settings(args: argparse.Namespace) -> Settings:
     )
     settings.idle_timeout = _env_int("BUNKER_IDLE_TIMEOUT", settings.idle_timeout, 0, 86400)
     settings.rpc_tls = _env_bool("BUNKER_RPC_TLS", settings.rpc_tls)
+    if os.environ.get("BUNKER_DAEMON_SSL"):
+        settings.daemon_ssl = os.environ["BUNKER_DAEMON_SSL"].strip().lower()
+    if os.environ.get("BUNKER_DAEMON_CA"):
+        settings.daemon_ssl_ca = os.environ["BUNKER_DAEMON_CA"].strip()
+    if os.environ.get("BUNKER_DAEMON_FINGERPRINTS"):
+        settings.daemon_ssl_fingerprints = os.environ[
+            "BUNKER_DAEMON_FINGERPRINTS"
+        ].strip()
+    if os.environ.get("BUNKER_DAEMON_LOGIN"):
+        settings.daemon_login = os.environ["BUNKER_DAEMON_LOGIN"].strip()
+    if os.environ.get("BUNKER_PROXY"):
+        settings.proxy = os.environ["BUNKER_PROXY"].strip()
     settings.init_data_dir = _env_bool("BUNKER_INIT_DATA_DIR", settings.init_data_dir)
     if os.environ.get("BUNKER_RPC_BINARY"):
         settings.rpc_binary = os.environ["BUNKER_RPC_BINARY"]
@@ -475,6 +549,14 @@ def load_settings(args: argparse.Namespace) -> Settings:
         settings.network = args.network
     if args.daemon_address:
         settings.daemon_address = args.daemon_address
+    if args.daemon_ssl:
+        settings.daemon_ssl = args.daemon_ssl
+    if args.daemon_ca:
+        settings.daemon_ssl_ca = args.daemon_ca
+    if args.daemon_fingerprint:
+        settings.daemon_ssl_fingerprints = args.daemon_fingerprint
+    if args.proxy:
+        settings.proxy = args.proxy
     if args.trusted_daemon:
         settings.trusted_daemon = True
     if args.offline:
@@ -510,6 +592,25 @@ def load_settings(args: argparse.Namespace) -> Settings:
         raise ConfigError(
             f"Red inválida: {settings.network!r}. Usa una de: {', '.join(NETWORKS)}"
         )
+    if settings.daemon_ssl not in ("autodetect", "enabled", "disabled"):
+        raise ConfigError(
+            "daemon_ssl debe ser autodetect, enabled o disabled"
+        )
+    for name, value in (
+        ("daemon_ssl_ca", settings.daemon_ssl_ca),
+        ("daemon_ssl_fingerprints", settings.daemon_ssl_fingerprints),
+        ("daemon_login", settings.daemon_login),
+        ("proxy", settings.proxy),
+    ):
+        if value and any(char in value for char in "\n\r\x00"):
+            raise ConfigError(f"{name} contiene caracteres inválidos")
+    if settings.daemon_login and ":" not in settings.daemon_login:
+        raise ConfigError("daemon_login debe tener formato usuario:password")
+    if settings.daemon_ssl_ca:
+        ca_path = Path(settings.daemon_ssl_ca).expanduser()
+        if not ca_path.is_file():
+            raise ConfigError(f"No existe daemon_ssl_ca: {ca_path}")
+        settings.daemon_ssl_ca = str(ca_path.resolve())
     if not settings.daemon_address:
         settings.daemon_address = f"127.0.0.1:{DEFAULT_DAEMON_PORTS[settings.network]}"
     settings.daemon_address = normalize_daemon_address(
@@ -693,13 +794,18 @@ def read_meta(directory: Path) -> dict[str, Any]:
 
 
 def write_meta(
-    directory: Path, name: str, network: str, seed_confirmed: bool = False
+    directory: Path,
+    name: str,
+    network: str,
+    seed_confirmed: bool = False,
+    watch_only: bool = False,
 ) -> None:
     meta = {
         "name": name,
         "network": network,
         "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "seed_confirmed": bool(seed_confirmed),
+        "watch_only": bool(watch_only),
         "app": APP_NAME,
         "version": VERSION,
     }
@@ -884,6 +990,7 @@ def normalize_address(text: str) -> str:
 
 
 PAYMENT_ID_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+VIEW_KEY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def parse_monero_uri(
@@ -927,6 +1034,71 @@ def parse_monero_uri(
                 "no se pueden usar ambos a la vez"
             )
     return address, amount, payment_id
+
+
+def wallet_is_watch_only(wallet: Wallet) -> bool:
+    return wallet.meta.get("watch_only") is True
+
+
+def outbox_dir(settings: Settings) -> Path:
+    path = settings.data_dir / "outbox"
+    path.mkdir(mode=0o700, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o700)
+    return path
+
+
+def write_tx_payload(
+    settings: Settings, prefix: str, wallet: Wallet, payload: dict[str, Any]
+) -> Path:
+    directory = outbox_dir(settings)
+    stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base_name = f"{prefix}_{wallet.name}_{stamp}"
+    path = directory / f"{base_name}.json"
+    counter = 1
+    while path.exists():
+        path = directory / f"{base_name}_{counter}.json"
+        counter += 1
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        raise
+    return path
+
+
+def resolve_tx_path(settings: Settings, text: str) -> Path:
+    raw = (text or "").strip()
+    if not raw:
+        raise BunkerError("Falta la ruta del archivo de transacción")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = outbox_dir(settings) / path
+    if path.is_symlink():
+        raise BunkerError(f"El archivo de transacción no puede ser un symlink: {path}")
+    path = path.resolve()
+    if not path.is_file():
+        raise BunkerError(f"No existe o no es un archivo regular: {path}")
+    if path.stat().st_size > 10 * 1024 * 1024:
+        raise BunkerError("El archivo de transacción es demasiado grande")
+    return path
+
+
+def read_tx_payload(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise BunkerError(f"No se pudo leer {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise BunkerError("El archivo de transacción no contiene un objeto JSON")
+    return data
 
 
 def shorten(text: str, left: int = 14, right: int = 10) -> str:
@@ -1497,12 +1669,7 @@ class MoneroRPC:
             f"rpc-login={self._rpc_user}:{self._rpc_password}",
             "log-file=/dev/null",
         ]
-        if self.settings.offline:
-            lines.append("offline=1")
-        else:
-            lines.append(f"daemon-address={self.settings.daemon_address}")
-            if self.settings.trusted_daemon:
-                lines.append("trusted-daemon=1")
+        lines.extend(daemon_config_lines(self.settings))
         if self.settings.network == "stagenet":
             lines.append("stagenet=1")
         elif self.settings.network == "testnet":
@@ -1961,6 +2128,37 @@ class MoneroRPC:
             raise BunkerError("El RPC no devolvió la semilla mnemónica")
         return seed
 
+    def query_view_key(self, timeout: float = 60) -> str:
+        result = self.rpc("query_key", {"key_type": "view_key"}, timeout=timeout)
+        view_key = str(result.get("key") or "").strip()
+        if not view_key:
+            raise BunkerError("El RPC no devolvió la clave de vista")
+        return view_key
+
+    def generate_from_keys(
+        self,
+        filename: str,
+        password: str,
+        address: str,
+        view_key: str,
+        restore_height: int = 0,
+        language: str = "English",
+        timeout: float = 600,
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "generate_from_keys",
+            {
+                "filename": filename,
+                "address": address,
+                "viewkey": view_key,
+                "password": password,
+                "restore_height": int(restore_height),
+                "language": language,
+                "autosave_current": True,
+            },
+            timeout=timeout,
+        )
+
     def get_address(self, timeout: float = 60) -> str:
         result = self.rpc("get_address", {"account_index": 0}, timeout=timeout)
         address = str(result.get("address") or "").strip()
@@ -2088,6 +2286,9 @@ class MoneroRPC:
         amount: int,
         priority: int = 2,
         payment_id: Optional[str] = None,
+        do_not_relay: bool = False,
+        get_tx_hex: bool = False,
+        get_tx_metadata: bool = False,
         timeout: float = 300,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -2097,11 +2298,46 @@ class MoneroRPC:
         }
         if payment_id:
             params["payment_id"] = payment_id
+        if do_not_relay:
+            params["do_not_relay"] = True
+        if get_tx_hex:
+            params["get_tx_hex"] = True
+        if get_tx_metadata:
+            params["get_tx_metadata"] = True
         return self.rpc(
             "transfer",
             params,
             timeout=timeout,
             retry=False,  # nunca reintentar un envío automáticamente
+        )
+
+    def describe_unsigned(
+        self, unsigned_txset: str, timeout: float = 120
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "describe_transfer",
+            {"unsigned_txset": unsigned_txset},
+            timeout=timeout,
+        )
+
+    def sign_transfer(
+        self, unsigned_txset: str, timeout: float = 600
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "sign_transfer",
+            {"unsigned_txset": unsigned_txset},
+            timeout=timeout,
+            retry=False,
+        )
+
+    def submit_transfer(
+        self, signed_txset: str, timeout: float = 600
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "submit_transfer",
+            {"tx_data_hex": signed_txset},
+            timeout=timeout,
+            retry=False,
         )
 
 
@@ -2119,6 +2355,10 @@ def _split_host_port(address: str) -> tuple[str, int]:
 def daemon_fee_estimate(settings: Settings) -> Optional[dict[str, Any]]:
     """Consulta get_fee_estimate al monerod configurado (solo HTTP)."""
     if settings.offline or not settings.daemon_address:
+        return None
+    if settings.daemon_ssl == "enabled" or settings.proxy or settings.daemon_login:
+        # La consulta directa es HTTP plano; con TLS/proxy/auth la omitimos
+        # en lugar de degradar la conexión.
         return None
     try:
         host, port = _split_host_port(settings.daemon_address)
@@ -2444,6 +2684,131 @@ def restore_wallet_flow(settings: Settings, ui: UI) -> Optional[Wallet]:
         raise
 
 
+def create_watch_only_flow(settings: Settings, ui: UI) -> Optional[Wallet]:
+    ui.clear()
+    ui.banner()
+    ui.title("CREAR WALLET WATCH-ONLY (SOLO VER)")
+    ui.warn(
+        "Una wallet watch-only tiene la clave de vista, no la de gasto. Puede "
+        "consultar saldo e historial y preparar transacciones sin firmar."
+    )
+    ui.warn(
+        "La clave de vista permite ver todo el historial de la wallet. Trátala "
+        "como un secreto: no la publiques."
+    )
+    print()
+    name = ui.ask("Nombre de la wallet watch-only (ej. wallet_online): ")
+    try:
+        name = validate_wallet_name(name)
+    except BunkerError as exc:
+        ui.error(str(exc))
+        ui.pause()
+        return None
+    directory, _, keys_file = wallet_paths(settings.data_dir, name)
+    if directory.exists():
+        ui.error(f"Ya existe una carpeta llamada {name!r}.")
+        ui.pause()
+        return None
+    password = prompt_new_password(settings, ui)
+    address = ""
+    view_key = ""
+    try:
+        try:
+            address = normalize_address(ui.ask("Dirección pública (95 caracteres): "))
+        except BunkerError as exc:
+            ui.error(str(exc))
+            ui.pause()
+            return None
+        view_key = ui.secret("Clave de vista privada (64 hex): ").strip().lower()
+        if not VIEW_KEY_RE.fullmatch(view_key):
+            ui.error("La clave de vista debe ser hexadecimal de 64 caracteres.")
+            ui.pause()
+            return None
+        height_text = ui.ask(
+            "Altura de restauración (0 = escanear desde el génesis): "
+        ) or "0"
+        try:
+            restore_height = int(height_text)
+        except ValueError:
+            ui.error("La altura debe ser un número entero.")
+            ui.pause()
+            return None
+        if restore_height < 0:
+            ui.error("La altura no puede ser negativa.")
+            ui.pause()
+            return None
+        language = ui.ask("Idioma [English]: ") or "English"
+        try:
+            directory.mkdir(mode=0o700)
+        except OSError as exc:
+            ui.error(f"No se pudo crear {directory}: {exc}")
+            ui.pause()
+            return None
+        with contextlib.suppress(OSError):
+            os.chmod(directory, 0o700)
+
+        rpc: Optional[MoneroRPC] = None
+        try:
+            rpc = MoneroRPC(settings, directory, name)
+            with spinner("Iniciando motor Monero (RPC local)..."):
+                rpc.start()
+            with spinner("Generando wallet watch-only..."):
+                result = rpc.generate_from_keys(
+                    name,
+                    password,
+                    address,
+                    view_key,
+                    restore_height=restore_height,
+                    language=language,
+                )
+                returned = str(result.get("address") or "").strip()
+                if returned and returned != address:
+                    raise BunkerError(
+                        "La dirección devuelta no coincide con la dirección indicada"
+                    )
+            with contextlib.suppress(OSError):
+                write_meta(
+                    directory,
+                    name,
+                    settings.network,
+                    seed_confirmed=True,
+                    watch_only=True,
+                )
+            with spinner("Cerrando wallet..."):
+                rpc.close()
+        except BaseException as exc:
+            if rpc is not None:
+                with contextlib.suppress(Exception):
+                    rpc.close()
+            if not keys_file.exists():
+                shutil.rmtree(directory, ignore_errors=True)
+            else:
+                ui.warn("La wallet watch-only existe, pero ocurrió un error.")
+            if isinstance(exc, BunkerError):
+                ui.error(str(exc))
+            else:
+                ui.error(f"Error inesperado: {exc}")
+            ui.pause()
+            return None
+        finally:
+            del password
+            del view_key
+        ui.ok("Wallet watch-only creada.")
+        ui.info("Dirección:")
+        print(f"    {address}")
+        ui.warn(
+            "Para enviar, prepara la transacción aquí, fírmala en la máquina "
+            "offline y transmite el archivo firmado desde esta wallet."
+        )
+        ui.pause()
+        return load_wallet(settings.data_dir, name)
+    except (KeyboardInterrupt, UserCancelled):
+        with contextlib.suppress(Exception):
+            del password
+            del view_key
+        raise
+
+
 def authenticate_wallet(
     settings: Settings, ui: UI, wallet: Wallet
 ) -> Optional[MoneroRPC]:
@@ -2532,6 +2897,8 @@ def render_wallet(
     ui.banner()
     print()
     print(f"  Wallet     : {ui.bold(wallet.name)}")
+    if wallet_is_watch_only(wallet):
+        print(f"  Modo       : {ui.cyan('watch-only (sin clave de gasto)')}")
     print(f"  Red        : {settings.network}")
     if settings.offline:
         print(f"  Nodo       : {ui.yellow('OFFLINE (sin conexión)')}")
@@ -2556,12 +2923,19 @@ def render_wallet(
     print()
     print(ui.cyan("-" * 64))
     print("  1) Recibir (dirección + QR)")
-    if settings.offline:
+    if wallet_is_watch_only(wallet):
+        print("  2) Preparar envío (sin firmar)")
+    elif settings.offline:
         print("  2) Enviar XMR (bloqueado en modo offline)")
     else:
         print("  2) Enviar XMR")
     print("  3) Actualizar saldo")
     print("  4) Historial de transacciones")
+    if wallet_is_watch_only(wallet):
+        print("  u) Enviar transacción firmada")
+    else:
+        print("  f) Firmar transacción desde archivo")
+        print("  u) Enviar transacción firmada")
     print("  5) Cerrar wallet y volver")
     print(ui.cyan("-" * 64))
     if settings.idle_timeout > 0:
@@ -2609,6 +2983,44 @@ def show_receive(ui: UI, settings: Settings, address: str) -> None:
         return
     print(result.stdout)
     ui.info("Escanea el QR con la app de Monero o copia la dirección.")
+
+
+def summarize_unsigned_description(result: dict[str, Any]) -> dict[str, Any]:
+    recipients: list[dict[str, Any]] = []
+    fee = 0
+    change = 0
+    payment_ids: set[str] = set()
+    entries = result.get("desc")
+    if not isinstance(entries, list):
+        entries = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            fee += int(entry.get("fee") or 0)
+        with contextlib.suppress(TypeError, ValueError):
+            change += int(entry.get("change_amount") or 0)
+        payment_id = str(entry.get("payment_id") or "").strip()
+        if payment_id:
+            payment_ids.add(payment_id)
+        items = entry.get("recipients")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                with contextlib.suppress(TypeError, ValueError):
+                    recipients.append(
+                        {
+                            "address": str(item.get("address") or ""),
+                            "amount": int(item.get("amount") or 0),
+                        }
+                    )
+    return {
+        "recipients": recipients,
+        "fee": fee,
+        "change": change,
+        "payment_ids": sorted(payment_ids),
+    }
 
 
 def history_entries(
@@ -2881,6 +3293,349 @@ def show_send(
     return True
 
 
+def show_prepare_unsigned(
+    ui: UI,
+    settings: Settings,
+    rpc: MoneroRPC,
+    wallet: Wallet,
+    balance: dict[str, Any],
+) -> bool:
+    if settings.offline:
+        ui.error(
+            "Modo offline: no se puede construir la transacción sin un nodo "
+            "(se necesitan decoys y altura)."
+        )
+        ui.pause()
+        return False
+    if not wallet_is_watch_only(wallet):
+        ui.error(
+            "Esta wallet tiene clave de gasto. Para el flujo offline, usa una "
+            "wallet watch-only en la máquina online."
+        )
+        ui.pause()
+        return False
+    ui.clear()
+    ui.banner()
+    ui.title("PREPARAR TRANSACCIÓN SIN FIRMAR")
+    raw_address = ui.ask("Dirección destino: ")
+    try:
+        address, uri_amount, payment_id = parse_monero_uri(raw_address)
+    except BunkerError as exc:
+        ui.error(str(exc))
+        ui.pause()
+        return False
+    try:
+        validation = rpc.validate_address(address)
+    except BunkerError as exc:
+        ui.warn(f"No se pudo validar la dirección contra el RPC: {exc}")
+        validation = {}
+    if validation:
+        if not validation.get("valid"):
+            ui.error("El RPC considera que la dirección no es válida.")
+            ui.pause()
+            return False
+        nettype = str(validation.get("nettype") or "").lower()
+        if nettype and nettype != settings.network:
+            ui.error(f"La dirección es de {nettype}, pero estás en {settings.network}.")
+            ui.pause()
+            return False
+    if uri_amount is not None:
+        default_amount = format_xmr(uri_amount)
+        raw_amount = ui.ask(f"Monto a enviar (XMR) [{default_amount}]: ")
+        if not raw_amount.strip():
+            amount = uri_amount
+        else:
+            try:
+                amount = parse_xmr_amount(raw_amount)
+            except BunkerError as exc:
+                ui.error(str(exc))
+                ui.pause()
+                return False
+    else:
+        try:
+            amount = parse_xmr_amount(ui.ask("Monto a enviar (XMR): "))
+        except BunkerError as exc:
+            ui.error(str(exc))
+            ui.pause()
+            return False
+    priority = choose_priority(ui)
+    with spinner("Estimando comisión..."):
+        fee_estimate = rpc.estimate_fee(priority)
+    unlocked = int(balance.get("unlocked_balance", 0) or 0)
+    ui.clear()
+    ui.banner()
+    ui.title("CONFIRMAR TRANSACCIÓN SIN FIRMAR")
+    print(f"  Destino   : {address}")
+    if payment_id:
+        print(f"  Payment ID: {payment_id}")
+    print(f"  Monto     : {ui.bold(format_xmr(amount) + ' XMR')}")
+    print(f"  Prioridad : {priority} (1=baja, 2=normal, 3=alta)")
+    print(f"  Disponible: {format_xmr(unlocked)} XMR")
+    if fee_estimate is not None:
+        print(f"  Comisión  : ≈ {format_xmr(fee_estimate)} XMR (estimada)")
+    else:
+        print("  Comisión  : se calculará al firmar")
+    print()
+    ui.warn("Esto NO transmite nada: genera un archivo para firmar offline.")
+    if amount > unlocked:
+        ui.error("El monto supera el saldo disponible de la wallet watch-only.")
+        ui.pause()
+        return False
+    if ui.ask('Escribe exactamente "PREPARAR" para continuar: ').strip() != "PREPARAR":
+        ui.error("Preparación cancelada.")
+        ui.pause()
+        return False
+    try:
+        with spinner("Construyendo transacción sin firmar..."):
+            result = rpc.transfer(
+                address,
+                amount,
+                priority,
+                payment_id=payment_id,
+                do_not_relay=True,
+                get_tx_hex=True,
+            )
+    except RPCError as exc:
+        ui.error(f"El nodo rechazó la transacción: {exc}")
+        ui.pause()
+        return False
+    except BunkerError as exc:
+        ui.error(str(exc))
+        ui.warn(
+            "No se transmitió nada. Si el error fue de red, verifica el estado "
+            "de la wallet antes de reintentar."
+        )
+        ui.pause()
+        return False
+    unsigned_txset = str(result.get("unsigned_txset") or "").strip()
+    if not unsigned_txset:
+        ui.error(
+            "El RPC no devolvió unsigned_txset. Comprueba que la wallet es "
+            "watch-only y que el nodo está sincronizado."
+        )
+        ui.pause()
+        return False
+    try:
+        description = rpc.describe_unsigned(unsigned_txset)
+    except BunkerError as exc:
+        ui.error(f"No se pudo verificar la transacción construida: {exc}")
+        ui.pause()
+        return False
+    summary = summarize_unsigned_description(description)
+    recipients = summary["recipients"]
+    total_out = sum(int(item["amount"]) for item in recipients)
+    if (
+        len(recipients) != 1
+        or recipients[0]["address"] != address
+        or total_out != amount
+    ):
+        ui.error(
+            "La transacción construida no coincide con el destino/monto solicitado. "
+            "No se guardó el archivo."
+        )
+        ui.pause()
+        return False
+    payload = {
+        "kind": UNSIGNED_TX_KIND,
+        "version": 1,
+        "network": settings.network,
+        "wallet": wallet.name,
+        "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "unsigned_txset": unsigned_txset,
+        "tx_hash": str(result.get("tx_hash") or ""),
+        "amount": amount,
+        "fee": result.get("fee"),
+        "destination": address,
+        "payment_id": payment_id or "",
+    }
+    try:
+        path = write_tx_payload(settings, "unsigned", wallet, payload)
+    except OSError as exc:
+        ui.error(f"No se pudo guardar el archivo: {exc}")
+        ui.pause()
+        return False
+    ui.clear()
+    ui.banner()
+    ui.title("TRANSACCIÓN SIN FIRMAR GUARDADA")
+    ui.ok("Archivo creado para la máquina offline:")
+    print(f"    {path}")
+    print()
+    ui.warn(
+        "Llévalo por un medio controlado (USB), fírmalo en la máquina air-gapped "
+        "y trae de vuelta el archivo firmado. No lo envíes por chat/email."
+    )
+    ui.pause()
+    return True
+
+
+def sign_transaction_file(
+    ui: UI, settings: Settings, rpc: MoneroRPC, wallet: Wallet
+) -> bool:
+    if wallet_is_watch_only(wallet):
+        ui.error("Una wallet watch-only no tiene clave de gasto y no puede firmar.")
+        ui.pause()
+        return False
+    ui.clear()
+    ui.banner()
+    ui.title("FIRMAR TRANSACCIÓN DESDE ARCHIVO")
+    path_text = ui.ask("Archivo unsigned (ruta o nombre en outbox): ")
+    try:
+        path = resolve_tx_path(settings, path_text)
+        payload = read_tx_payload(path)
+        if payload.get("kind") != UNSIGNED_TX_KIND:
+            raise BunkerError("El archivo no es una transacción sin firmar de este proyecto")
+        unsigned_txset = str(payload.get("unsigned_txset") or "").strip()
+        if not unsigned_txset:
+            raise BunkerError("El archivo no contiene unsigned_txset")
+        if payload.get("network") not in (None, settings.network):
+            raise BunkerError(
+                f"La transacción es de {payload.get('network')}, no de {settings.network}"
+            )
+    except BunkerError as exc:
+        ui.error(str(exc))
+        ui.pause()
+        return False
+    try:
+        with spinner("Verificando transacción sin firmar..."):
+            description = rpc.describe_unsigned(unsigned_txset)
+    except BunkerError as exc:
+        ui.error(f"No se pudo verificar la transacción: {exc}")
+        ui.warn("No se firmará un archivo que no se pueda describir.")
+        ui.pause()
+        return False
+    summary = summarize_unsigned_description(description)
+    recipients = summary["recipients"]
+    if not recipients:
+        ui.error("La transacción no tiene destinatarios verificables; no se firma.")
+        ui.pause()
+        return False
+    ui.clear()
+    ui.banner()
+    ui.title("VERIFICAR ANTES DE FIRMAR")
+    for recipient in recipients:
+        print(f"  Destino   : {recipient['address']}")
+        print(f"  Monto     : {ui.bold(format_xmr(recipient['amount']) + ' XMR')}")
+    print(f"  Fee       : {format_xmr(summary['fee'])} XMR")
+    print(f"  Cambio    : {format_xmr(summary['change'])} XMR")
+    if summary["payment_ids"]:
+        print(f"  Payment ID: {', '.join(summary['payment_ids'])}")
+    print()
+    ui.warn("Verifica esta información contra lo que esperabas ANTES de firmar.")
+    if ui.ask('Escribe exactamente "FIRMAR" para firmar: ').strip() != "FIRMAR":
+        ui.error("Firma cancelada.")
+        ui.pause()
+        return False
+    try:
+        with spinner("Firmando transacción offline..."):
+            result = rpc.sign_transfer(unsigned_txset)
+    except RPCError as exc:
+        ui.error(f"Error al firmar: {exc}")
+        ui.pause()
+        return False
+    except BunkerError as exc:
+        ui.error(str(exc))
+        ui.pause()
+        return False
+    signed_txset = str(result.get("signed_txset") or "").strip()
+    if not signed_txset:
+        ui.error("El RPC no devolvió signed_txset")
+        ui.pause()
+        return False
+    signed_payload = {
+        "kind": SIGNED_TX_KIND,
+        "version": 1,
+        "network": settings.network,
+        "wallet": wallet.name,
+        "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "signed_txset": signed_txset,
+        "tx_hash_list": result.get("tx_hash_list") or [],
+        "amount": payload.get("amount"),
+        "fee": payload.get("fee"),
+        "destination": payload.get("destination"),
+        "payment_id": payload.get("payment_id", ""),
+        "source_file": str(path),
+    }
+    try:
+        output = write_tx_payload(settings, "signed", wallet, signed_payload)
+    except OSError as exc:
+        ui.error(f"No se pudo guardar el archivo firmado: {exc}")
+        ui.pause()
+        return False
+    ui.clear()
+    ui.banner()
+    ui.title("TRANSACCIÓN FIRMADA")
+    ui.ok("Archivo firmado creado:")
+    print(f"    {output}")
+    hashes = result.get("tx_hash_list") or []
+    for tx_hash in hashes:
+        print(f"    TXID: {tx_hash}")
+    ui.warn(
+        "Lleva este archivo a la máquina online y usa 'u) Enviar transacción "
+        "firmada'. No lo transmitas desde la máquina offline."
+    )
+    ui.pause()
+    return True
+
+
+def submit_signed_transaction(
+    ui: UI, settings: Settings, rpc: MoneroRPC, wallet: Wallet
+) -> bool:
+    if settings.offline:
+        ui.error("Modo offline: no se puede transmitir. Reinicia sin --offline.")
+        ui.pause()
+        return False
+    ui.clear()
+    ui.banner()
+    ui.title("ENVIAR TRANSACCIÓN FIRMADA")
+    path_text = ui.ask("Archivo signed (ruta o nombre en outbox): ")
+    try:
+        path = resolve_tx_path(settings, path_text)
+        payload = read_tx_payload(path)
+        if payload.get("kind") != SIGNED_TX_KIND:
+            raise BunkerError("El archivo no es una transacción firmada de este proyecto")
+        signed_txset = str(payload.get("signed_txset") or "").strip()
+        if not signed_txset:
+            raise BunkerError("El archivo no contiene signed_txset")
+        if payload.get("network") not in (None, settings.network):
+            raise BunkerError(
+                f"La transacción es de {payload.get('network')}, no de {settings.network}"
+            )
+    except BunkerError as exc:
+        ui.error(str(exc))
+        ui.pause()
+        return False
+    if ui.ask('Escribe exactamente "TRANSMITIR" para confirmar: ').strip() != "TRANSMITIR":
+        ui.error("Transmisión cancelada.")
+        ui.pause()
+        return False
+    try:
+        with spinner("Transmitiendo transacción firmada..."):
+            result = rpc.submit_transfer(signed_txset)
+    except RPCError as exc:
+        ui.error(f"El nodo rechazó la transacción: {exc}")
+        ui.pause()
+        return False
+    except BunkerError as exc:
+        ui.error(str(exc))
+        ui.warn(
+            "No reintentes a ciegas: verifica el historial/pool antes de intentar "
+            "transmitir otra vez."
+        )
+        ui.pause()
+        return False
+    ui.clear()
+    ui.banner()
+    ui.title("TRANSACCIÓN TRANSMITIDA")
+    hashes = result.get("tx_hash_list") or []
+    if hashes:
+        for tx_hash in hashes:
+            ui.ok(f"TXID: {tx_hash}")
+    else:
+        ui.warn("El RPC no devolvió tx_hash_list; revisa el historial.")
+    ui.pause()
+    return True
+
+
 def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
     rpc: Optional[MoneroRPC] = None
     try:
@@ -2932,12 +3687,27 @@ def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
                 show_receive(ui, settings, address)
                 ui.pause()
             elif choice in ("2", "e", "enviar"):
-                if settings.offline:
+                if wallet_is_watch_only(wallet):
+                    show_prepare_unsigned(ui, settings, rpc, wallet, balance)
+                elif settings.offline:
                     ui.warn("Modo offline: el envío está bloqueado.")
                     ui.pause()
                     continue
-                sent = show_send(ui, settings, rpc, wallet, balance)
-                if sent:
+                else:
+                    sent = show_send(ui, settings, rpc, wallet, balance)
+                    if sent:
+                        try:
+                            balance = rpc.get_balance()
+                            height = rpc.get_height()
+                            refreshed_at = None
+                        except BunkerError:
+                            pass
+            elif choice in ("p", "preparar", "unsigned"):
+                show_prepare_unsigned(ui, settings, rpc, wallet, balance)
+            elif choice in ("f", "firmar", "sign"):
+                sign_transaction_file(ui, settings, rpc, wallet)
+            elif choice in ("u", "submit", "transmitir"):
+                if submit_signed_transaction(ui, settings, rpc, wallet):
                     try:
                         balance = rpc.get_balance()
                         height = rpc.get_height()
@@ -2982,6 +3752,7 @@ def wallet_menu(settings: Settings, ui: UI) -> None:
         print(ui.cyan("-" * 64))
         print("  n) Crear nueva wallet")
         print("  i) Restaurar/importar desde semilla")
+        print("  w) Crear watch-only (solo ver)")
         print("  r) Recargar lista")
         print("  q) Salir")
         print(ui.cyan("-" * 64))
@@ -2995,6 +3766,9 @@ def wallet_menu(settings: Settings, ui: UI) -> None:
             continue
         if choice in ("i", "importar", "restaurar"):
             restore_wallet_flow(settings, ui)
+            continue
+        if choice in ("w", "watch", "watch-only"):
+            create_watch_only_flow(settings, ui)
             continue
         if choice in ("r", "recargar"):
             continue

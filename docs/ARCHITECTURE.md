@@ -123,6 +123,30 @@ Usuario                 bunker.py                    monero-wallet-rpc
 `meta.json` se crea con `seed_confirmed=false` y solo pasa a `true` si el quiz
 se completa. Si queda `false`, la interfaz permite recibir pero bloquea enviar.
 
+## Watch-only + firma offline
+
+```
+ONLINE (sin spend key)                     OFFLINE (air-gapped)
+─────────────────────                      ────────────────────
+watch-only wallet                          wallet con spend key
+  │                                           │
+  ├─ 2) Preparar sin firmar                    │
+  │   transfer(do_not_relay=true)              │
+  │   describe_transfer(unsigned_txset)        │
+  │   outbox/unsigned_*.json ────── USB ─────► f) Firmar archivo
+  │                                           │   describe_transfer
+  │                                           │   verifica destino/monto/fee
+  │                                           │   sign_transfer
+  │◄──────────── signed_*.json ───────────────┘
+  ├─ u) Transmitir firmada
+  │   submit_transfer(signed_txset)
+  └─ tx_hash
+```
+
+La wallet online solo tiene view key. La offline nunca se conecta; el archivo
+firmado se transporta manualmente. `describe_transfer` es la fuente de verdad
+para lo que se muestra antes de firmar. Detalle: `docs/OFFLINE-SIGNING.md`.
+
 ## Flujo de apertura y sesión
 
 ```
@@ -182,6 +206,8 @@ INICIO
 | Historial `get_transfers` | Verificar pool/pendientes tras timeout | Requiere nodo online para pool fresco |
 | Fee estimada (nodo + tamaño) | Evita sorpresas antes de firmar | Es aproximada; el fee real se conoce al firmar |
 | Idle timeout | Reduce sesión desatendida | Cierra la wallet y pide contraseña otra vez |
+| Watch-only + firma offline | La máquina online no tiene spend key | Requiere USB/air-gap y verificación manual |
+| Usuario/VT/AppArmor | Reduce procesos del mismo UID y GUI | No sustituye a una VM/air-gap |
 
 ## Manejo de errores
 
@@ -199,7 +225,7 @@ INICIO
 - Subdirecciones y etiquetas (`create_address`, `label_address`).
 - Cambio de contraseña (`change_wallet_password`).
 - Exportación de tx key/proof.
-- Modo “solo ver” (view-only) para una máquina online.
+- Integración con hardware wallets (Ledger/Trezor).
 - Empaquetado en un solo binario (PyInstaller) si se quiere evitar Python.
-- Aislamiento del RPC en un usuario/VM dedicado (el mismo UID sigue fuera del
-  modelo de amenaza).
+- Aislamiento del RPC en una VM dedicada; el usuario/VT/AppArmor ya está en
+  `deploy/`.

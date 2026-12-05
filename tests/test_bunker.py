@@ -219,6 +219,32 @@ class WalletFilesTests(unittest.TestCase):
             self.assertTrue((directory / "meta.json").stat().st_mode & 0o077 == 0)
 
 
+class DaemonConfigTests(unittest.TestCase):
+    def test_daemon_config_lines(self):
+        settings = bunker.Settings(
+            data_dir=Path("/tmp"),
+            daemon_address="node.example:18081",
+            daemon_ssl="enabled",
+            daemon_ssl_ca="/etc/ssl/certs/ca.pem",
+            daemon_ssl_fingerprints="AA:BB",
+            daemon_login="user:pass",
+            proxy="socks5://127.0.0.1:9050",
+            trusted_daemon=True,
+        )
+        lines = bunker.daemon_config_lines(settings)
+        self.assertIn("daemon-address=node.example:18081", lines)
+        self.assertIn("daemon-ssl=enabled", lines)
+        self.assertIn("daemon-ssl-ca-certificates=/etc/ssl/certs/ca.pem", lines)
+        self.assertIn("daemon-ssl-allowed-fingerprints=AA:BB", lines)
+        self.assertIn("daemon-login=user:pass", lines)
+        self.assertIn("proxy=socks5://127.0.0.1:9050", lines)
+        self.assertIn("trusted-daemon=1", lines)
+
+    def test_daemon_config_offline(self):
+        settings = bunker.Settings(data_dir=Path("/tmp"), offline=True)
+        self.assertEqual(bunker.daemon_config_lines(settings), ["offline=1"])
+
+
 class SettingsTests(unittest.TestCase):
     def test_config_and_cli_override(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -408,6 +434,60 @@ class HistoryAndFeeTests(unittest.TestCase):
             self.assertFalse(settings.rpc_tls)
 
 
+class TxFileTests(unittest.TestCase):
+    def test_roundtrip_and_permissions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = bunker.Settings(data_dir=Path(temp))
+            wallet = bunker.Wallet(
+                name="w",
+                directory=Path(temp) / "w",
+                wallet_file=Path(temp) / "w" / "w",
+                keys_file=Path(temp) / "w" / "w.keys",
+            )
+            payload = {
+                "kind": bunker.UNSIGNED_TX_KIND,
+                "unsigned_txset": "abcd",
+                "amount": 1,
+            }
+            path = bunker.write_tx_payload(settings, "unsigned", wallet, payload)
+            self.assertTrue(path.exists())
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            self.assertEqual(bunker.read_tx_payload(path), payload)
+            self.assertEqual(
+                bunker.resolve_tx_path(settings, path.name), path.resolve()
+            )
+
+    def test_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as temp:
+            settings = bunker.Settings(data_dir=Path(temp))
+            target = Path(temp) / "target.json"
+            target.write_text("{}")
+            link = Path(temp) / "outbox" / "link.json"
+            link.parent.mkdir()
+            link.symlink_to(target)
+            with self.assertRaises(bunker.BunkerError):
+                bunker.resolve_tx_path(settings, str(link))
+
+    def test_summarize_unsigned_description(self):
+        result = {
+            "desc": [
+                {
+                    "fee": 1000,
+                    "change_amount": 500,
+                    "payment_id": "0011223344556677",
+                    "recipients": [
+                        {"address": REAL_ADDRESS, "amount": 2000}
+                    ],
+                }
+            ]
+        }
+        summary = bunker.summarize_unsigned_description(result)
+        self.assertEqual(summary["fee"], 1000)
+        self.assertEqual(summary["change"], 500)
+        self.assertEqual(summary["recipients"][0]["amount"], 2000)
+        self.assertEqual(summary["payment_ids"], ["0011223344556677"])
+
+
 class RPCParamsTests(unittest.TestCase):
     def _client(self):
         settings = bunker.Settings(data_dir=Path("/tmp"))
@@ -427,6 +507,38 @@ class RPCParamsTests(unittest.TestCase):
         self.assertEqual(captured["method"], "transfer")
         self.assertEqual(captured["params"]["payment_id"], "0011223344556677")
         self.assertEqual(captured["params"]["destinations"][0]["amount"], 123)
+
+    def test_watch_only_rpc_params(self):
+        client = self._client()
+        calls = []
+
+        def fake_rpc(method, params=None, timeout=None, retry=False):
+            calls.append((method, params))
+            return {"address": REAL_ADDRESS, "signed_txset": "s", "tx_hash_list": ["h"]}
+
+        client.rpc = fake_rpc  # type: ignore[assignment]
+        client.generate_from_keys(
+            "w", "password123456", REAL_ADDRESS, "ab" * 32, 10, "English"
+        )
+        client.describe_unsigned("unsigned")
+        client.sign_transfer("unsigned")
+        client.submit_transfer("signed")
+        client.transfer(
+            REAL_ADDRESS,
+            123,
+            2,
+            do_not_relay=True,
+            get_tx_hex=True,
+            get_tx_metadata=True,
+        )
+        self.assertEqual(calls[0][0], "generate_from_keys")
+        self.assertNotIn("spendkey", calls[0][1])
+        self.assertEqual(calls[1][0], "describe_transfer")
+        self.assertEqual(calls[2][0], "sign_transfer")
+        self.assertEqual(calls[3][0], "submit_transfer")
+        self.assertTrue(calls[4][1]["do_not_relay"])
+        self.assertTrue(calls[4][1]["get_tx_hex"])
+        self.assertTrue(calls[4][1]["get_tx_metadata"])
 
     def test_restore_and_transfers_params(self):
         client = self._client()

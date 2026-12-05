@@ -13,6 +13,14 @@ network = mainnet
 # testnet:  127.0.0.1:28081
 daemon_address = 127.0.0.1:18081
 
+# TLS hacia monerod: autodetect | enabled | disabled.
+# Si enabled, usa daemon_ssl_ca y/o daemon_ssl_fingerprints.
+daemon_ssl = autodetect
+# daemon_ssl_ca = /ruta/a/ca.pem
+# daemon_ssl_fingerprints = AA:BB:CC:...  (SHA-1, separados por comas)
+# daemon_login = usuario:password   # si el nodo exige auth; cuidado con este archivo
+# proxy = socks5://127.0.0.1:9050    # Tor/SOCKS; útil para .onion
+
 # true solo si el nodo es tuyo y confías en él.
 trusted_daemon = false
 

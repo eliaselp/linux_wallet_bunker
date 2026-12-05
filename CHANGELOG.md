@@ -3,6 +3,27 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado semántico.
 
+## [0.4.0] — 2026-12-05
+
+### Añadido
+
+- **Watch-only + firma offline**: crear wallet solo con view key, preparar
+  transacciones sin firmar, firmarlas en una máquina air-gapped y transmitir el
+  archivo firmado. La firma verifica destino/monto/fee con `describe_transfer`.
+- **Despliegue dedicado**: usuario Linux, VT de texto, AppArmor y lanzador;
+  guía reproducible en `deploy/` y `deploy/README.md`.
+- **Nodo TLS/auth/proxy**: `daemon_ssl`, CA/fingerprints, `daemon_login` y
+  proxy SOCKS para Tor; se pasan a `monero-wallet-rpc`.
+- `outbox/` para archivos de transacción; validación de symlinks/tamaño.
+- Tests de watch-only, archivos de transacción, parámetros RPC y configuración
+  del nodo.
+
+### Notas
+
+- El flujo watch-only/offline está probado en creación y descripción; la firma
+  con fondos reales debe probarse en `stagenet`.
+- La consulta directa de fee se omite si el nodo usa TLS/proxy/auth.
+
 ## [0.2.0] — 2026-12-04
 
 ### Añadido

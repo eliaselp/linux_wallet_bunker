@@ -162,6 +162,24 @@ no parece cifrado, muestra una advertencia y exige escribir `ENTENDIDO`;
 - Bloqueo `flock` con `O_NOFOLLOW` y comprobación de `nlink`, para evitar dos
   instancias y symlinks/hardlinks maliciosos.
 
+### 3.7 Watch-only + firma offline
+
+- La máquina online puede usar una wallet **watch-only** (dirección + view key):
+  no tiene clave de gasto y no puede firmar ni extraer la semilla.
+- Las transacciones sin firmar se guardan en `outbox/` con modo `0600`; se
+  validan tamaño, symlinks y estructura JSON.
+- La máquina air-gapped, con la wallet de gasto, llama a `describe_transfer`
+  sobre el `unsigned_txset` y muestra **destinatarios, montos, fee y cambio
+  reales** antes de exigir `FIRMAR`.
+- La watch-only online transmite el `signed_txset` con `submit_transfer` y pide
+  `TRANSMITIR`.
+- Un proceso hostil online puede ver el historial (view key) y proponer
+  transacciones, pero no firmar. La verificación offline es la última barrera
+  contra una transacción manipulada.
+- El despliegue con usuario dedicado/VT/AppArmor está en `deploy/README.md`;
+  reduce la superficie de la máquina que ejecuta la TUI, pero no sustituye a la
+  separación offline.
+
 ## 4. Riesgos residuales
 
 Estos riesgos **no** están resueltos:
@@ -169,7 +187,9 @@ Estos riesgos **no** están resueltos:
 1. **Root/malware/keylogger.** Puede leer memoria, teclado y pantalla.
 2. **Procesos hostiles del mismo UID.** No hay aislamiento real; pueden leer
    `/proc`, el config temporal durante el arranque y hablar con el RPC si
-   obtienen las credenciales. Usa un usuario/VM dedicado.
+   obtienen las credenciales. Mitigación real: watch-only + firma offline
+   (`docs/OFFLINE-SIGNING.md`) o hardware wallet; el despliegue con usuario/VT
+   dedicado (`deploy/README.md`) reduce la superficie pero no aísla del todo.
 3. **`CAP_NET_RAW` en loopback.** Con TLS activo (por defecto) el canal está
    cifrado y pinneado; el riesgo vuelve si se usa `--no-rpc-tls`, porque Digest
    no cifra el cuerpo. No desactives TLS en producción.
@@ -222,7 +242,8 @@ Antes de usar fondos reales:
 - [ ] Uso un nodo local o Tor si me importa la privacidad de red.
 - [ ] No hay cámaras, grabs o screen sharing cuando veo la semilla.
 - [ ] Uso una cuenta/VM dedicada y no ejecuto procesos no confiables del mismo
-      UID mientras la wallet está abierta.
+      UID mientras la wallet está abierta. Si no, uso watch-only + firma offline.
+- [ ] Probé el flujo watch-only/offline con `stagenet` antes de mainnet.
 - [ ] Entiendo que root/malware puede robar todo.
 
 ## 6. Respuesta a incidentes

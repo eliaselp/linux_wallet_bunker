@@ -7,7 +7,7 @@ externas de Python) que organiza varias wallets de Monero en carpetas dentro de
 un volumen LUKS/VeraCrypt. La interfaz es el script; el motor es
 `monero-wallet-rpc`, el binario oficial del paquete Monero CLI.
 
-> **Estado: alpha (v0.2.0).** No está auditado. Pruébalo primero en `stagenet`
+> **Estado: alpha (v0.4.0).** No está auditado. Pruébalo primero en `stagenet`
 > y con cantidades pequeñas. Lee [docs/SECURITY.md](docs/SECURITY.md) antes de
 > usarlo con fondos reales. Cambios: [CHANGELOG.md](CHANGELOG.md).
 
@@ -20,6 +20,12 @@ un volumen LUKS/VeraCrypt. La interfaz es el script; el motor es
   tres palabras al azar.
 - **Restaura wallets desde la semilla** sin salir de la TUI (altura e idioma
   configurables).
+- **Watch-only + firma offline**: crea una wallet solo con view key en la
+  máquina online, prepara transacciones sin firmar, fírmalas en una máquina
+  air-gapped y transmite el archivo firmado. Ver
+  [docs/OFFLINE-SIGNING.md](docs/OFFLINE-SIGNING.md).
+- **Despliegue dedicado** con usuario, VT de texto y AppArmor en
+  [deploy/README.md](deploy/README.md).
 - Abre una wallet pidiendo la contraseña y muestra saldo, saldo disponible y
   altura de la cadena.
 - **Recibir**: muestra la dirección pública y un QR `monero:<dirección>`.
@@ -158,8 +164,10 @@ Al arrancar:
    hayas respaldado la semilla: usa `i` para restaurar en una wallet de prueba.
 6. `i` restaura una wallet desde una semilla (25/13 palabras); pide nombre,
    contraseña, idioma y altura.
-7. Al abrir una wallet, pide la contraseña (3 intentos).
-8. El menú de la wallet muestra siempre saldo y saldo disponible:
+7. `w` crea una wallet **watch-only** con dirección + clave de vista, para el
+   flujo online/offline.
+8. Al abrir una wallet, pide la contraseña (3 intentos).
+9. El menú de la wallet muestra siempre saldo y saldo disponible:
 
 ```
   Wallet     : wallet_ahorro
@@ -175,6 +183,8 @@ Al arrancar:
   2) Enviar XMR
   3) Actualizar saldo
   4) Historial de transacciones
+  f) Firmar transacción desde archivo
+  u) Enviar transacción firmada
   5) Cerrar wallet y volver
 ```
 
@@ -219,7 +229,24 @@ desactiva. También puedes cerrar manualmente con la opción `5`.
 
 `--offline` no conecta a ningún nodo. Puedes ver dirección y saldo en caché,
 pero **el envío está bloqueado** en la interfaz. Útil para una máquina
-air-gapped que solo recibe.
+air-gapped que solo recibe o para firmar transacciones.
+
+### Watch-only y firma offline
+
+Para que un proceso hostil en la máquina online no pueda firmar:
+
+1. En la máquina online crea una wallet `w) watch-only` con la dirección y la
+   view key de tu wallet de gasto.
+2. En la watch-only, `2) Preparar envío (sin firmar)` genera
+   `data/outbox/unsigned_*.json`.
+3. Lleva el archivo por USB a la máquina air-gapped, abre la wallet con clave
+   de gasto y usa `f) Firmar transacción desde archivo`.
+4. La máquina offline llama a `describe_transfer` y muestra destino, monto,
+   fee y cambio reales antes de pedir `FIRMAR`.
+5. Devuelve `signed_*.json` a la online y usa `u) Enviar transacción firmada`.
+
+Detalle completo, formato de archivos y límites:
+[docs/OFFLINE-SIGNING.md](docs/OFFLINE-SIGNING.md).
 
 ## Estructura de datos
 
@@ -227,6 +254,7 @@ air-gapped que solo recibe.
 data/
 ├── bunker.conf                 # opcional, sin secretos
 ├── .bunker.lock                # bloqueo entre instancias
+├── outbox/                     # unsigned_*.json / signed_*.json
 ├── wallet_ahorro/
 │   ├── wallet_ahorro           # cache de la wallet (Monero)
 │   ├── wallet_ahorro.keys      # claves cifradas (Monero)
@@ -238,8 +266,8 @@ data/
 ```
 
 La semilla **no** se guarda en `meta.json` ni en ningún otro archivo del
-proyecto. `meta.json` contiene nombre, red, fecha y un booleano
-`seed_confirmed` (si es `false`, la interfaz bloquea los envíos).
+proyecto. `meta.json` contiene nombre, red, fecha, `seed_confirmed` y
+`watch_only` (si `seed_confirmed` es `false`, la interfaz bloquea los envíos).
 
 ## Configuración
 
@@ -249,6 +277,11 @@ Copia `bunker.conf.example` a `<data-dir>/bunker.conf`:
 [bunker]
 network = mainnet
 daemon_address = 127.0.0.1:18081
+daemon_ssl = autodetect
+# daemon_ssl_ca = /ruta/a/ca.pem
+# daemon_ssl_fingerprints = AA:BB:CC:...
+# daemon_login = usuario:password
+# proxy = socks5://127.0.0.1:9050
 trusted_daemon = false
 refresh_timeout = 120
 startup_timeout = 120
@@ -267,6 +300,8 @@ También puedes usar variables de entorno:
 - `BUNKER_TRUSTED_DAEMON`, `BUNKER_ALLOW_UNENCRYPTED`
 - `BUNKER_REFRESH_TIMEOUT`, `BUNKER_STARTUP_TIMEOUT`, `BUNKER_IDLE_TIMEOUT`
 - `BUNKER_RPC_TLS`, `BUNKER_OPENSSL`
+- `BUNKER_DAEMON_SSL`, `BUNKER_DAEMON_CA`, `BUNKER_DAEMON_FINGERPRINTS`
+- `BUNKER_DAEMON_LOGIN`, `BUNKER_PROXY`
 - `BUNKER_RPC_BINARY`, `BUNKER_QRENCODE`
 
 ### Redes de prueba
@@ -278,6 +313,18 @@ También puedes usar variables de entorno:
 
 `stagenet` es la forma recomendada de probar el flujo completo antes de usar
 XMR reales. También existe `testnet` (puerto 28081).
+
+### Nodo remoto, TLS y Tor
+
+- `daemon_ssl = autodetect|enabled|disabled`.
+- `daemon_ssl_ca = /ruta/ca.pem` para verificar un certificado propio.
+- `daemon_ssl_fingerprints = AA:BB:...` para pinning SHA-1.
+- `daemon_login = usuario:password` si el nodo exige autenticación (mejor en
+  `bunker.conf` que en la línea de comandos).
+- `proxy = socks5://127.0.0.1:9050` para Tor/SOCKS; útil con `.onion`.
+
+La consulta de fee directa se omite cuando el nodo usa TLS, proxy o auth; el
+resto del flujo sigue funcionando.
 
 ## Seguridad
 
@@ -312,12 +359,34 @@ Además, **un proceso hostil del mismo usuario** puede leer archivos temporales
 durante la ventana de arranque, inspeccionar `/proc` o hablar con el RPC local:
 no hay aislamiento real entre procesos del mismo UID. Con TLS activo, un
 proceso con `CAP_NET_RAW` ya no puede leer el contenido del canal; si usas
-`--no-rpc-tls`, vuelve a ser HTTP plano y Digest no cifra nada. Para un bunker
-serio, usa un usuario/VM dedicado para esta tarea y no ejecutes procesos no
-confiables en la misma sesión.
+`--no-rpc-tls`, vuelve a ser HTTP plano y Digest no cifra nada.
+
+La mitigación real es **sacar la clave de gasto de la máquina online**:
+watch-only + firma offline ([docs/OFFLINE-SIGNING.md](docs/OFFLINE-SIGNING.md))
+o una hardware wallet. El despliegue con usuario dedicado, VT y AppArmor
+([deploy/README.md](deploy/README.md)) reduce la superficie, pero no sustituye
+a una VM/air-gap si el atacante controla el mismo UID. Para un bunker serio,
+usa un usuario/VM dedicado y no ejecutes procesos no confiables en la misma
+sesión.
 
 No uses esto con fondos que no puedas permitirte perder sin haber revisado el
 código y el modelo de amenaza.
+
+## Despliegue dedicado (usuario + VT + AppArmor)
+
+Para reducir el riesgo de procesos del entorno gráfico:
+
+```bash
+sudo ./deploy/setup-dedicated-user.sh --data-dir /media/bunker/data
+sudo passwd bunker
+```
+
+Después entra en una VT de texto (`Ctrl+Alt+F3`) como `bunker` y ejecuta
+`linux-wallet-bunker`. El instalador copia el código a `/opt`, crea el perfil
+AppArmor, configura el lanzador y, opcionalmente, auto-login en `tty3` con
+`--enable-vt-autologin`.
+
+Guía completa, verificación y límites: [deploy/README.md](deploy/README.md).
 
 ## Restaurar una wallet
 
@@ -351,9 +420,13 @@ que puedes verificar la dirección antes de usar la wallet.
 - [x] `monero:` URI con `tx_amount` y `tx_payment_id`; validación de dirección/red.
 - [x] TLS efímero con pinning para el RPC local.
 - [x] Bloqueo por inactividad.
+- [x] Watch-only + firma offline por archivos.
+- [x] Despliegue con usuario dedicado, VT de texto y AppArmor.
+- [x] TLS/autenticación/proxy hacia `monerod` (nodo remoto/Tor).
 - [ ] Subdirecciones y etiquetas.
 - [ ] Cambio de contraseña de wallet (`change_wallet_password`).
-- [ ] Integración con hardware wallets (Ledger/Trezor).
+- [ ] Integración con hardware wallets (Ledger/Trezor) — diseño en
+  [docs/HARDWARE-WALLET.md](docs/HARDWARE-WALLET.md).
 - [ ] Empaquetado y pruebas en más distros.
 - [ ] Auditoría externa.
 

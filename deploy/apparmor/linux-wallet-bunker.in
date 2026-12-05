@@ -1,0 +1,61 @@
+#include <tunables/global>
+
+# Perfil AppArmor para la TUI + monero-wallet-rpc.
+# Se aplica con: aa-exec -p linux-wallet-bunker -- /usr/bin/python3 .../bunker.py
+# El instalador sustituye @APP_DIR@, @DATA_DIR@ y @RPC_BINARY@.
+
+profile linux-wallet-bunker /usr/bin/python3 flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  #include <abstractions/python>
+  #include <abstractions/nameservice>
+
+  # Código y configuración del proyecto
+  @APP_DIR@/** r,
+  /etc/linux-wallet-bunker.conf r,
+
+  # Datos de wallets (volumen cifrado)
+  @DATA_DIR@/** rw,
+
+  # Secretos efímeros y terminal
+  /dev/shm/** rw,
+  /dev/null rw,
+  /dev/urandom r,
+  /dev/tty rw,
+  /dev/pts/* rw,
+  /proc/self/mountinfo r,
+  /proc/self/fd/** r,
+  /proc/self/** r,
+  /proc/mounts r,
+  /proc/cpuinfo r,
+  /proc/meminfo r,
+
+  # Detección de dm-crypt
+  /sys/dev/block/** r,
+  /sys/class/block/** r,
+  /sys/block/** r,
+  /sys/devices/system/cpu/** r,
+
+  # Binarios que el script ejecuta (heredan este perfil)
+  @RPC_BINARY@ ix,
+  @OPENSSL_BINARY@ ix,
+  @QRENCODE_BINARY@ ix,
+
+  # TLS / certificados / zona horaria / locales
+  /etc/ssl/certs/** r,
+  /etc/ssl/openssl.cnf r,
+  /usr/lib/ssl/** r,
+  /etc/localtime r,
+  /usr/share/zoneinfo/** r,
+  /usr/share/locale/** r,
+  /usr/share/monero/** r,
+  /usr/lib/monero/** mr,
+  /usr/lib/x86_64-linux-gnu/** mr,
+  /lib/x86_64-linux-gnu/** mr,
+  /usr/lib/** mr,
+  /lib/** mr,
+
+  # Red: RPC local y nodo (HTTP/HTTPS)
+  network inet stream,
+  network inet6 stream,
+  network unix stream,
+}
