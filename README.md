@@ -7,9 +7,9 @@ externas de Python) que organiza varias wallets de Monero en carpetas dentro de
 un volumen LUKS/VeraCrypt. La interfaz es el script; el motor es
 `monero-wallet-rpc`, el binario oficial del paquete Monero CLI.
 
-> **Estado: alpha (v0.1.0).** No está auditado. Pruébalo primero en `stagenet`
+> **Estado: alpha (v0.2.0).** No está auditado. Pruébalo primero en `stagenet`
 > y con cantidades pequeñas. Lee [docs/SECURITY.md](docs/SECURITY.md) antes de
-> usarlo con fondos reales.
+> usarlo con fondos reales. Cambios: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -18,11 +18,18 @@ un volumen LUKS/VeraCrypt. La interfaz es el script; el motor es
 - Lista las wallets disponibles en `data/` (una carpeta por wallet).
 - Crea wallets nuevas y muestra la semilla **una sola vez**, pidiendo confirmar
   tres palabras al azar.
+- **Restaura wallets desde la semilla** sin salir de la TUI (altura e idioma
+  configurables).
 - Abre una wallet pidiendo la contraseña y muestra saldo, saldo disponible y
   altura de la cadena.
 - **Recibir**: muestra la dirección pública y un QR `monero:<dirección>`.
-- **Enviar**: pide dirección, monto y prioridad; muestra un resumen y exige
-  escribir `ENVIAR` antes de firmar y transmitir.
+- **Enviar**: valida la dirección contra el RPC, acepta URIs `monero:` con
+  `tx_amount` y `tx_payment_id`, muestra una comisión estimada y exige escribir
+  `ENVIAR` antes de firmar y transmitir.
+- **Historial**: `get_transfers` con entradas, salidas, pendientes, pool y
+  fallidas; útil para verificar un envío tras un timeout.
+- **Bloqueo por inactividad** configurable: cierra la wallet y pide la
+  contraseña otra vez.
 - Redibuja la interfaz después de cada acción.
 - Funciona en modo `--offline` para consultar direcciones/saldo en caché sin
   conectar a ningún nodo.
@@ -50,15 +57,19 @@ Es viable, pero al probarla contra el binario real aparecieron estos problemas:
 | Dirección | `get_address` |
 | Saldo | `get_balance` |
 | Sincronizar | `refresh` |
+| Restaurar | `restore_deterministic_wallet` |
+| Validar dirección | `validate_address` |
+| Historial | `get_transfers` |
+| Estimar tamaño/fee | `estimate_tx_size_and_weight` + `get_fee_estimate` del nodo |
 | Enviar | `transfer` |
 | Cerrar | `close_wallet` |
 
 La contraseña **no se pasa por `argv` ni se escribe en disco**: se envía al RPC
-local, que escucha solo en `127.0.0.1`, en un puerto aleatorio y con
-autenticación HTTP Digest de credenciales aleatorias. El archivo de
-configuración del RPC se crea en `/dev/shm`, se pasa al hijo por un fd heredado
-y se desvincula antes de esperar el arranque. Esto es más fuerte que un
-`--password-file` temporal.
+local, que escucha solo en `127.0.0.1`, en un puerto aleatorio, con TLS de
+certificado efímero (pinning SHA-256) y autenticación HTTP Digest de
+credenciales aleatorias. El archivo de configuración y el certificado del RPC
+se crean en `/dev/shm`, se pasan/leen y se desvinculan antes de esperar el
+arranque. Esto es más fuerte que un `--password-file` temporal.
 
 La wallet sigue teniendo que descifrarse en memoria para operar. Eso es
 inevitable con cualquier motor Monero: no existe un modo de consultar saldo o
@@ -72,6 +83,7 @@ exposición se controla y se documenta.
 - `monero-wallet-rpc` del paquete oficial **Monero CLI**. Probado contra
   0.17.2.0; usa la última 0.18.x disponible.
 - `qrencode` (opcional, para el QR).
+- `openssl` (para el TLS efímero del RPC local).
 - Un volumen cifrado (LUKS, VeraCrypt, gocryptfs, CryFS, etc.). El script
   avisa y pide confirmación si detecta que `data/` no está cifrado.
 
@@ -79,7 +91,7 @@ exposición se controla y se documenta.
 
 ```bash
 sudo apt update
-sudo apt install qrencode
+sudo apt install qrencode openssl
 ```
 
 Descarga Monero CLI **solo desde el sitio oficial** y verifica la firma GPG y
@@ -143,9 +155,11 @@ Al arrancar:
 4. `n` crea una wallet nueva; pide nombre y contraseña (mínimo 12 caracteres).
 5. Al crearla, muestra las 25 palabras y pide confirmar tres al azar con la
    pantalla ya limpia. Esto es una comprobación básica, **no** una prueba de que
-   hayas respaldado la semilla: haz además una restauración de prueba.
-6. Al abrir una wallet, pide la contraseña (3 intentos).
-7. El menú de la wallet muestra siempre saldo y saldo disponible:
+   hayas respaldado la semilla: usa `i` para restaurar en una wallet de prueba.
+6. `i` restaura una wallet desde una semilla (25/13 palabras); pide nombre,
+   contraseña, idioma y altura.
+7. Al abrir una wallet, pide la contraseña (3 intentos).
+8. El menú de la wallet muestra siempre saldo y saldo disponible:
 
 ```
   Wallet     : wallet_ahorro
@@ -160,7 +174,8 @@ Al arrancar:
   1) Recibir (dirección + QR)
   2) Enviar XMR
   3) Actualizar saldo
-  4) Cerrar wallet y volver
+  4) Historial de transacciones
+  5) Cerrar wallet y volver
 ```
 
 ### Recibir
@@ -172,15 +187,29 @@ estrecha, se muestra solo la dirección (válida para copiar).
 ### Enviar
 
 Pide dirección o URI `monero:...` (soporta `tx_amount` como valor por defecto y
-**rechaza** `tx_payment_id` para no enviar un pago incompleto), monto con hasta
-12 decimales (usa punto, no coma) y prioridad:
+`tx_payment_id` de 16 hex; rechaza parámetros que no entiende), valida la
+dirección y la red contra el RPC, pide monto con hasta 12 decimales (usa punto,
+no coma) y prioridad:
 
 - `1` baja (más barata, puede tardar)
 - `2` normal (recomendada)
 - `3` alta (más rápida, comisión mayor)
 
-Luego muestra destino, monto, saldo y advierte que la operación es irreversible.
-Solo transmite si escribes exactamente `ENVIAR`.
+Luego muestra destino, monto, saldo, **comisión estimada** y total aproximado;
+advierte que la operación es irreversible. Solo transmite si escribes
+exactamente `ENVIAR`. Después muestra el `txid` y la comisión real.
+
+### Historial
+
+La opción `4` consulta `get_transfers` y muestra entradas, salidas, pendientes,
+pool y fallidas con monto, fee, confirmaciones, altura, fecha y txid. Si un
+envío quedó en timeout, revisa **POOL/PEND** aquí antes de reintentar.
+
+### Bloqueo por inactividad
+
+`idle_timeout` (por defecto 300 s) cierra la wallet y vuelve al menú si no hay
+actividad; para seguir hay que introducir la contraseña de nuevo. `0` lo
+desactiva. También puedes cerrar manualmente con la opción `5`.
 
 ### Offline
 
@@ -223,8 +252,11 @@ daemon_address = 127.0.0.1:18081
 trusted_daemon = false
 refresh_timeout = 120
 startup_timeout = 120
+idle_timeout = 300
+rpc_tls = true
 monero_wallet_rpc = monero-wallet-rpc
 qrencode = qrencode
+openssl = openssl
 ```
 
 También puedes usar variables de entorno:
@@ -233,7 +265,8 @@ También puedes usar variables de entorno:
 - `BUNKER_NETWORK`, `BUNKER_DAEMON_ADDRESS`
 - `BUNKER_OFFLINE`, `BUNKER_NO_REFRESH`, `BUNKER_INIT_DATA_DIR`
 - `BUNKER_TRUSTED_DAEMON`, `BUNKER_ALLOW_UNENCRYPTED`
-- `BUNKER_REFRESH_TIMEOUT`, `BUNKER_STARTUP_TIMEOUT`
+- `BUNKER_REFRESH_TIMEOUT`, `BUNKER_STARTUP_TIMEOUT`, `BUNKER_IDLE_TIMEOUT`
+- `BUNKER_RPC_TLS`, `BUNKER_OPENSSL`
 - `BUNKER_RPC_BINARY`, `BUNKER_QRENCODE`
 
 ### Redes de prueba
@@ -255,9 +288,11 @@ Resumen; el detalle está en [docs/SECURITY.md](docs/SECURITY.md):
 - Data-dir existente, propiedad del usuario y modo `0700`; no se crean
   mountpoints accidentales.
 - Contraseña de wallet solo en memoria; nunca en `argv`, logs ni archivos.
-- RPC local con Digest, puerto aleatorio, credenciales aleatorias y sin IPv6.
-- Configuración del RPC en `/dev/shm` (sin fallback a `/tmp`), pasada por fd
-  heredado y desvinculada antes de esperar el arranque.
+- RPC local con **TLS de certificado efímero + pinning SHA-256**, Digest, puerto
+  aleatorio, credenciales aleatorias y sin IPv6. `--no-rpc-tls` existe solo para
+  depuración y vuelve a HTTP plano.
+- Configuración y certificado del RPC en `/dev/shm` (sin fallback a `/tmp`),
+  pasados por fd/leídos y desvinculados antes de esperar el arranque.
 - Sin `shell=True`; direcciones y montos se pasan como argumentos/JSON.
 - Semilla mostrada una vez y nunca escrita a disco; `seed_confirmed` bloquea
   envíos si el quiz no se completó.
@@ -275,19 +310,23 @@ un nodo remoto pueden filtrar información.
 
 Además, **un proceso hostil del mismo usuario** puede leer archivos temporales
 durante la ventana de arranque, inspeccionar `/proc` o hablar con el RPC local:
-no hay aislamiento real entre procesos del mismo UID. El RPC usa HTTP plano en
-loopback (Digest solo autentica, no cifra), así que un proceso con
-`CAP_NET_RAW` podría capturar la contraseña o la semilla. Para un bunker serio,
-usa un usuario/VM dedicado para esta tarea y no ejecutes procesos no confiables
-en la misma sesión.
+no hay aislamiento real entre procesos del mismo UID. Con TLS activo, un
+proceso con `CAP_NET_RAW` ya no puede leer el contenido del canal; si usas
+`--no-rpc-tls`, vuelve a ser HTTP plano y Digest no cifra nada. Para un bunker
+serio, usa un usuario/VM dedicado para esta tarea y no ejecutes procesos no
+confiables en la misma sesión.
 
 No uses esto con fondos que no puedas permitirte perder sin haber revisado el
 código y el modelo de amenaza.
 
 ## Restaurar una wallet
 
-Si pierdes el volumen, la semilla es la wallet. Puedes restaurar con el CLI
-oficial:
+Desde la TUI, en el menú de wallets elige `i) Restaurar/importar desde semilla`.
+Pide nombre, contraseña nueva, la semilla (sin eco), el idioma y la altura de
+restauración. Si no sabes la altura, usa `0` (escaneo completo, más lento).
+
+También puedes usar el CLI oficial y luego copiar los archivos a
+`data/wallet_recuperada/`:
 
 ```bash
 monero-wallet-cli --restore-deterministic-wallet \
@@ -301,12 +340,17 @@ carpeta con este script.
 
 **Haz una restauración de prueba antes de recibir fondos reales.** El quiz de
 tres palabras solo comprueba que copiaste algo; no demuestra que la semilla sea
-correcta ni que esté bien respaldada.
+correcta ni que esté bien respaldada. La TUI ahora también puede restaurar, así
+que puedes verificar la dirección antes de usar la wallet.
 
 ## Limitaciones / roadmap
 
-- [ ] Restaurar wallet desde la TUI (hoy se usa `monero-wallet-cli`).
-- [ ] Historial de transacciones (`get_transfers`).
+- [x] Restaurar wallet desde la TUI (`restore_deterministic_wallet`).
+- [x] Historial de transacciones (`get_transfers`).
+- [x] Fee estimada visible y comisión real después de firmar.
+- [x] `monero:` URI con `tx_amount` y `tx_payment_id`; validación de dirección/red.
+- [x] TLS efímero con pinning para el RPC local.
+- [x] Bloqueo por inactividad.
 - [ ] Subdirecciones y etiquetas.
 - [ ] Cambio de contraseña de wallet (`change_wallet_password`).
 - [ ] Integración con hardware wallets (Ledger/Trezor).
@@ -320,15 +364,37 @@ python3 -m py_compile bunker.py
 python3 -m unittest discover -s tests -v
 ```
 
-Los tests unitarios no necesitan Monero. Para una prueba de integración real,
-usa una wallet de `stagenet` y `--allow-unencrypted` solo en un directorio
-temporal de pruebas.
+Los tests unitarios no necesitan Monero. Para una prueba de integración real
+con el binario oficial (creación, apertura, TLS y restauración desde semilla):
+
+```bash
+export MONERO_WALLET_RPC=/ruta/a/monero-wallet-rpc
+export LD_LIBRARY_PATH=/ruta/a/libs   # si hace falta
+python3 tests/integration_monero.py
+```
+
+Usa un directorio temporal y `offline=1`; no toca wallets reales.
 
 ## Licencia
 
-Pendiente de definir por el autor. Si quieres publicarlo como open source,
-elige una licencia (MIT, Apache-2.0, GPL-3.0, AGPL-3.0) y añade el archivo
-`LICENSE` correspondiente.
+**GNU Affero General Public License v3.0, solo esa versión
+(AGPL-3.0-only).**
+
+- Puedes usar, estudiar, modificar y redistribuir el software.
+- Si distribuyes el software o una versión modificada, o lo ofreces como
+  servicio en red, debes mantener la licencia AGPL-3.0-only, publicar el código
+  correspondiente y conservar los avisos de copyright y el archivo `NOTICE`.
+- No puedes eliminar la atribución ni presentar la obra original como tuya.
+- Las contribuciones al repositorio canónico requieren firmar el
+  [CLA](CLA.md) para mantener la autoría del proyecto; ver
+  [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Ninguna licencia de software libre puede impedir que un fork tenga autores de
+sus propios cambios. Lo que sí hace esta combinación es mantener la obra
+original atribuida a su autor, obligar a que los derivados sigan siendo AGPL y
+reservar la autoría del repositorio canónico mediante el CLA.
+
+Copyright (C) 2026 Elías Eduardo Liranza Pérez (GitHub: `eliaselp`).
 
 ---
 

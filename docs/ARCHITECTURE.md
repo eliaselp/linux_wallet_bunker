@@ -8,13 +8,14 @@
 │                                                             │
 │  bunker.py                                                  │
 │  ├─ menú de wallets                                         │
-│  ├─ creación / autenticación                                │
+│  ├─ crear / restaurar / autenticación                       │
 │  ├─ recibir (dirección + QR)                                │
-│  ├─ enviar (confirmación explícita)                         │
-│  └─ saldo / sincronización                                  │
+│  ├─ enviar (fee estimada + confirmación explícita)          │
+│  ├─ historial / saldo / sincronización                      │
+│  └─ bloqueo por inactividad                                 │
 │                                                             │
-│           HTTP JSON-RPC en 127.0.0.1:puerto_efímero         │
-│           + HTTP Digest (usuario/pass aleatorios)           │
+│        HTTPS JSON-RPC en 127.0.0.1:puerto_efímero           │
+│        + TLS pinneado + HTTP Digest (usuario/pass random)   │
 │                           │                                 │
 │                           ▼                                 │
 │              monero-wallet-rpc (oficial)                    │
@@ -60,6 +61,9 @@ rpc-bind-ip=127.0.0.1
 rpc-use-ipv6=0
 rpc-bind-port=<efímero>
 rpc-login=bunker:<aleatorio>
+rpc-ssl=enabled
+rpc-ssl-certificate=/dev/shm/bunker-rpc-XXXX/tls/cert.pem
+rpc-ssl-private-key=/dev/shm/bunker-rpc-XXXX/tls/key.pem
 log-file=/dev/null
 offline=1                 # o daemon-address=...
 [stagenet=1 | testnet=1]
@@ -70,14 +74,17 @@ No se pasa `--wallet-file`: el RPC arranca **sin wallet abierta** y espera un
 JSON y no en `argv`. El archivo de configuración se pasa al hijo mediante un fd
 heredado (`--config-file /proc/self/fd/N`) y su nombre se desvincula
 inmediatamente, antes de esperar el arranque; el proceso ya tiene sus
-credenciales en memoria. El hijo se lanza con `PR_SET_PDEATHSIG=SIGTERM`,
-`PR_SET_DUMPABLE=0` y sin core dumps; antes de cada RPC se comprueba que sigue
-vivo.
+credenciales en memoria. El certificado TLS y su clave se generan por sesión en
+`/dev/shm`, se leen y se desvinculan en cuanto el servidor arranca; el cliente
+fija su SHA-256 y aborta si no coincide. El hijo se lanza con
+`PR_SET_PDEATHSIG=SIGTERM`, `PR_SET_DUMPABLE=0` y sin core dumps; antes de cada
+RPC se comprueba que sigue vivo.
 
 **Límite:** un proceso hostil del mismo UID todavía podría inspeccionar
-`/proc/<pid>/fd/N` si el sistema lo permite, o el HTTP plano de loopback. No hay
-aislamiento real entre procesos del mismo usuario; para eso hace falta otro
-UID/VM. Digest autentica, no cifra.
+`/proc/<pid>/fd/N` durante el arranque. No hay aislamiento real entre procesos
+del mismo usuario; para eso hace falta otro UID/VM. TLS protege el canal, pero
+no la memoria de un proceso comprometido. Si se usa `--no-rpc-tls`, el canal
+vuelve a ser HTTP plano.
 
 ### `qrencode`
 
@@ -146,11 +153,14 @@ INICIO
             └─ verificar binarios + lock
                  └─ MENÚ WALLETS
                       ├─ crear → CREANDO → semilla → quiz → MENÚ
+                      ├─ restaurar → restore_deterministic_wallet → MENÚ
                       ├─ abrir → AUTENTICANDO → SESIÓN
                       │                           ├─ recibir
-                      │                           ├─ enviar → confirmar → transfer
+                      │                           ├─ enviar → validar → fee
+                      │                           │         → confirmar → transfer
                       │                           ├─ actualizar
-                      │                           └─ cerrar
+                      │                           ├─ historial (get_transfers)
+                      │                           └─ cerrar / idle lock
                       └─ salir
 ```
 
@@ -167,7 +177,11 @@ INICIO
 | Sin reintento en `transfer` | Evita doble gasto por timeout | Si falla la red, el usuario repite a mano |
 | Semilla solo en pantalla | No crear copias en disco | Depende de que el usuario la copie bien; el quiz es básico |
 | `seed_confirmed` en meta | Evita enviar sin respaldo confirmado | Se puede editar a mano; no es una prueba criptográfica |
-| HTTP plano en loopback | Monero no ofrece TLS fácil en todas las versiones | `CAP_NET_RAW`/mismo UID quedan fuera del modelo |
+| TLS por sesión + pinning | Protege contraseña/semilla de `CAP_NET_RAW` y de un impostor en el puerto | Depende de `openssl`; el mismo UID sigue fuera del modelo |
+| Restaurar desde la TUI | Verificación real de la semilla antes de fondos | Escaneo desde altura 0 puede tardar |
+| Historial `get_transfers` | Verificar pool/pendientes tras timeout | Requiere nodo online para pool fresco |
+| Fee estimada (nodo + tamaño) | Evita sorpresas antes de firmar | Es aproximada; el fee real se conoce al firmar |
+| Idle timeout | Reduce sesión desatendida | Cierra la wallet y pide contraseña otra vez |
 
 ## Manejo de errores
 
@@ -182,9 +196,10 @@ INICIO
 
 ## Extensiones previstas
 
-- Restauración desde semilla (`restore_wallet` o CLI).
-- Historial (`get_transfers`), subdirecciones (`create_address`).
+- Subdirecciones y etiquetas (`create_address`, `label_address`).
 - Cambio de contraseña (`change_wallet_password`).
 - Exportación de tx key/proof.
 - Modo “solo ver” (view-only) para una máquina online.
 - Empaquetado en un solo binario (PyInstaller) si se quiere evitar Python.
+- Aislamiento del RPC en un usuario/VM dedicado (el mismo UID sigue fuera del
+  modelo de amenaza).

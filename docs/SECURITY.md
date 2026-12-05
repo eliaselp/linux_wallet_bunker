@@ -30,10 +30,10 @@ operarlo sin autoengaños. Es un proyecto alpha y no ha sido auditado.
    sistema lo permite. Mitigación parcial: nada de secretos en `argv`, RPC solo
    en loopback, puerto/Digest aleatorios, `/dev/shm` sin fallback y `PR_SET_DUMPABLE=0`.
    Para un bunker real, usa un usuario/VM dedicado.
-5. **Proceso local con `CAP_NET_RAW`.** Puede capturar el tráfico HTTP de
-   loopback. El RPC usa HTTP plano (Digest solo autentica, no cifra), así que
-   podría leer la contraseña o la semilla. Mitigación: usuario/VM dedicada;
-   TLS en el RPC está en el roadmap.
+5. **Proceso local con `CAP_NET_RAW`.** Con TLS activo (por defecto) no puede
+   leer el cuerpo cifrado; el riesgo reaparece con `--no-rpc-tls`, porque el RPC
+   usa HTTP plano y Digest solo autentica, no cifra. No desactives TLS en
+   producción.
 6. **Nodo remoto malicioso.** Mitigación: el nodo no puede firmar ni robar
    claves, pero ve tu IP y tus transacciones. Usa un nodo local o Tor.
 7. **Malware/root/keylogger en el equipo.** **No hay mitigación real.** Si el
@@ -76,24 +76,31 @@ sesión está abierta, la contraseña y las claves están en la memoria del proc
 - Puerto efímero elegido por el script (no 18083 fijo).
 - Usuario fijo `bunker` y contraseña aleatoria de 32 bytes por sesión.
 - HTTP Digest (el servidor de Monero no soporta Basic).
-- El archivo de configuración con esas credenciales se crea en `/dev/shm` con
+- **TLS activo por defecto** con un certificado autofirmado generado por
+  `openssl` para esa sesión (`/dev/shm`, modo `0600`). El cliente fija el
+  SHA-256 del certificado y aborta si no coincide; así un impostor en el puerto
+  no puede hacerse pasar por el RPC ni leer el cuerpo del canal.
+- El archivo de configuración con las credenciales se crea en `/dev/shm` con
   modo `0600`, se pasa al hijo mediante un fd heredado
   (`--config-file /proc/self/fd/N`) y su nombre se desvincula inmediatamente,
-  antes de esperar a que el servidor esté listo. No queda un archivo con nombre
-  y no hay fallback a `/tmp`.
+  antes de esperar a que el servidor esté listo. El certificado y la clave se
+  desvinculan en cuanto el servidor arranca. No queda un archivo con nombre y no
+  hay fallback a `/tmp`.
 - El proceso se lanza en una sesión nueva (`start_new_session=True`), con
   `PR_SET_PDEATHSIG` para que muera si el padre desaparece, `PR_SET_DUMPABLE=0`
   y core dumps desactivados.
 - Antes de cada llamada se comprueba que el proceso sigue vivo; si murió, la
   sesión se aborta en lugar de hablar con un impostor en el puerto.
 
-**Lo que esto no resuelve:** un proceso hostil del mismo UID puede leer el
-archivo de configuración durante los pocos segundos de arranque (antes de que se
-borre), o inspeccionar `/proc`, y quedarse con las credenciales del RPC. Digest
-tampoco cifra el cuerpo: la contraseña de la wallet y la semilla viajan en HTTP
-plano por loopback, y un proceso con `CAP_NET_RAW` podría capturarlas. El modelo
-asume que no hay procesos hostiles del mismo UID en la máquina; si los hay, usa
-un usuario/VM dedicado.
+`--no-rpc-tls` desactiva TLS solo para depuración; en ese modo el cuerpo del
+RPC vuelve a ser HTTP plano y un proceso con `CAP_NET_RAW` podría capturar la
+contraseña o la semilla.
+
+**Lo que esto no resuelve:** un proceso hostil del mismo UID puede intentar leer
+`/proc/<pid>/fd/N` durante la ventana de arranque, inspeccionar `/proc` o
+quedarse con las credenciales del RPC. El modelo asume que no hay procesos
+hostiles del mismo UID en la máquina; si los hay, usa un usuario/VM dedicado.
+TLS no protege contra un kernel/root comprometido ni contra `ptrace` permitido.
 
 ### 3.4 Semilla
 
@@ -104,7 +111,8 @@ un usuario/VM dedicado.
 - `meta.json` guarda `seed_confirmed: false` al crear; solo pasa a `true` si el
   quiz se completa. Si queda en `false`, la interfaz **bloquea los envíos**.
 - Aun así, tres palabras no demuestran que la semilla esté bien respaldada.
-  Haz una restauración de prueba con `monero-wallet-cli` antes de recibir fondos.
+  Haz una restauración de prueba (opción `i` de la TUI o `monero-wallet-cli`)
+  antes de recibir fondos.
 - Después de confirmar se limpia la pantalla, pero **el scrollback y las
   capturas pueden conservarla**. Cierra el terminal o bórralo si es sensible.
 - Si la confirmación falla, la wallet queda creada pero el script avisa: no
@@ -134,11 +142,18 @@ no parece cifrado, muestra una advertencia y exige escribir `ENTENDIDO`;
 
 - Validación de nombre de wallet: sin `/`, sin `..`, longitud y alfabeto
   limitados; se ignoran symlinks y entradas fuera del data-dir.
-- Validación de dirección: longitud 95/106 y alfabeto Base58 de Monero; el RPC
-  valida el checksum final. Las URI `monero:` aceptan `tx_amount` y rechazan
-  `tx_payment_id` y parámetros no soportados en lugar de ignorarlos.
+- Validación de dirección: longitud 95/106 y alfabeto Base58 de Monero; además
+  se llama a `validate_address` del RPC para comprobar checksum y red. Las URI
+  `monero:` aceptan `tx_amount` y `tx_payment_id` (16 hex); los parámetros no
+  soportados se rechazan en lugar de ignorarlos.
 - Monto con `Decimal`, máximo 12 decimales, sin comas ambiguas (`1,000`), tope
   `uint64` y precisión explícita.
+- Restauración con `restore_deterministic_wallet`: la semilla se pide sin eco y
+  la dirección resultante se muestra para compararla con la esperada.
+- Historial `get_transfers` para verificar pool/pendientes antes de reintentar
+  un envío tras un timeout.
+- Fee estimada con `estimate_tx_size_and_weight` + `get_fee_estimate` del nodo;
+  se muestra como aproximada y la comisión real se muestra después de firmar.
 - `transfer` **nunca** se reintenta automáticamente ante timeout, para evitar
   un doble envío; si el usuario interrumpe con Ctrl-C, se avisa de que la
   transacción pudo haberse emitido.
@@ -155,8 +170,9 @@ Estos riesgos **no** están resueltos:
 2. **Procesos hostiles del mismo UID.** No hay aislamiento real; pueden leer
    `/proc`, el config temporal durante el arranque y hablar con el RPC si
    obtienen las credenciales. Usa un usuario/VM dedicado.
-3. **`CAP_NET_RAW` en loopback.** Puede capturar el HTTP plano del RPC y leer la
-   contraseña o la semilla. Digest no cifra. TLS en el RPC es roadmap.
+3. **`CAP_NET_RAW` en loopback.** Con TLS activo (por defecto) el canal está
+   cifrado y pinneado; el riesgo vuelve si se usa `--no-rpc-tls`, porque Digest
+   no cifra el cuerpo. No desactives TLS en producción.
 4. **Swap/hibernación sin cifrar.** Las claves descifradas pueden terminar en
    swap. Desactiva swap o usa swap cifrada.
 5. **Cold boot / DMA / Thunderbolt.** Un atacante con acceso físico y equipo
@@ -195,11 +211,14 @@ Antes de usar fondos reales:
 - [ ] `data/` existe, es mío, tiene modo `0700` y está en el volumen cifrado,
       no en el disco del sistema.
 - [ ] Desactivé swap o usé swap cifrada.
+- [ ] Verifiqué que `rpc_tls = true` y que no uso `--no-rpc-tls` en producción.
 - [ ] Probé crear/abrir/recibir/enviar en `stagenet`.
+- [ ] Probé el historial y la estimación de comisión con un nodo real.
 - [ ] Guardé la semilla en papel/metal, fuera del equipo.
 - [ ] **Restauré la wallet desde la semilla** en una wallet de prueba y comparé
-      la dirección.
+      la dirección (la TUI ya permite hacerlo con `i`).
 - [ ] Sé restaurar la wallet con `monero-wallet-cli`.
+- [ ] Configuré `idle_timeout` y entiendo que cierra la wallet por inactividad.
 - [ ] Uso un nodo local o Tor si me importa la privacidad de red.
 - [ ] No hay cámaras, grabs o screen sharing cuando veo la semilla.
 - [ ] Uso una cuenta/VM dedicada y no ejecuto procesos no confiables del mismo

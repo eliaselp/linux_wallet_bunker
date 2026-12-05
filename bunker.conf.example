@@ -26,9 +26,16 @@ no_refresh = false
 refresh_timeout = 120
 startup_timeout = 120
 
+# Bloquear la wallet tras N segundos sin actividad (0 = desactivado).
+idle_timeout = 300
+
+# TLS con certificado efímero y pinning para el RPC local. Déjalo en true.
+rpc_tls = true
+
 # Binarios. Pueden ser nombres en PATH o rutas absolutas.
 monero_wallet_rpc = monero-wallet-rpc
 qrencode = qrencode
+openssl = openssl
 
 # Solo para pruebas en un directorio sin cifrar. No usar con fondos reales.
 allow_unencrypted = false

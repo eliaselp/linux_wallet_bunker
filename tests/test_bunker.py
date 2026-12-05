@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Elías Eduardo Liranza Pérez (eliaselp)
 """Tests unitarios de Linux Wallet Bunker.
 
 No necesitan Monero instalado: el motor RPC se prueba por integración aparte.
@@ -8,7 +10,9 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -74,11 +78,11 @@ class AddressTests(unittest.TestCase):
         self.assertEqual(bunker.normalize_address(REAL_ADDRESS), REAL_ADDRESS)
         self.assertEqual(
             bunker.parse_monero_uri("monero:" + REAL_ADDRESS + "?tx_amount=1.5"),
-            (REAL_ADDRESS, 1_500_000_000_000),
+            (REAL_ADDRESS, 1_500_000_000_000, None),
         )
         self.assertEqual(
             bunker.parse_monero_uri("monero:" + REAL_ADDRESS),
-            (REAL_ADDRESS, None),
+            (REAL_ADDRESS, None, None),
         )
 
     def test_invalid_address(self):
@@ -86,10 +90,21 @@ class AddressTests(unittest.TestCase):
             with self.assertRaises(bunker.BunkerError, msg=text):
                 bunker.normalize_address(text)
 
-    def test_uri_with_unsupported_payment_id(self):
-        with self.assertRaises(bunker.BunkerError):
+    def test_uri_with_payment_id(self):
+        self.assertEqual(
             bunker.parse_monero_uri(
                 "monero:" + REAL_ADDRESS + "?tx_payment_id=0011223344556677"
+            ),
+            (REAL_ADDRESS, None, "0011223344556677"),
+        )
+        for bad in ("xyz", "0011", "0" * 18):
+            with self.assertRaises(bunker.BunkerError):
+                bunker.parse_monero_uri(
+                    "monero:" + REAL_ADDRESS + "?tx_payment_id=" + bad
+                )
+        with self.assertRaises(bunker.BunkerError):
+            bunker.parse_monero_uri(
+                "monero:" + REAL_ADDRESS + "?tx_description=hola"
             )
 
 
@@ -285,6 +300,149 @@ class MountTests(unittest.TestCase):
         encrypted, description = bunker.encryption_status(Path.cwd())
         self.assertIsInstance(encrypted, bool)
         self.assertIn("(", description)
+
+
+class HistoryAndFeeTests(unittest.TestCase):
+    def test_history_entries(self):
+        result = {
+            "in": [
+                {
+                    "amount": 10**12,
+                    "fee": 0,
+                    "height": 100,
+                    "timestamp": 1700000000,
+                    "txid": "a" * 64,
+                }
+            ],
+            "out": [
+                {
+                    "amount": 2 * 10**12,
+                    "fee": 10**9,
+                    "height": 0,
+                    "timestamp": 1700000100,
+                    "txid": "b" * 64,
+                    "destinations": [
+                        {"address": REAL_ADDRESS, "amount": 2 * 10**12}
+                    ],
+                }
+            ],
+            "pool": [
+                {
+                    "amount": 3 * 10**12,
+                    "height": 0,
+                    "timestamp": 1700000200,
+                    "txid": "c" * 64,
+                }
+            ],
+        }
+        entries = bunker.history_entries(result, chain_height=110)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0]["type"], "POOL")
+        self.assertEqual(entries[1]["type"], "OUT")
+        self.assertEqual(entries[1]["destination"], REAL_ADDRESS)
+        self.assertEqual(entries[2]["confirmations"], 11)
+
+    def test_estimate_fee_atomic(self):
+        self.assertEqual(bunker.estimate_fee_atomic(1000, 80, 10000), 80000)
+        self.assertEqual(bunker.estimate_fee_atomic(1001, 80, 10000), 90000)
+        self.assertIsNone(bunker.estimate_fee_atomic(0, 80))
+        self.assertIsNone(bunker.estimate_fee_atomic(1000, 0))
+
+    def test_daemon_fee_estimate(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - API de http.server
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                body = json.dumps(
+                    {
+                        "id": "0",
+                        "jsonrpc": "2.0",
+                        "result": {
+                            "fee": 80,
+                            "fees": [40, 80, 160, 320],
+                            "quantization_mask": 10000,
+                            "status": "OK",
+                        },
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):  # silencia el log del test
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            settings = bunker.Settings(
+                data_dir=Path("/tmp"),
+                daemon_address=f"127.0.0.1:{server.server_address[1]}",
+                offline=False,
+            )
+            result = bunker.daemon_fee_estimate(settings)
+            assert result is not None
+            self.assertEqual(result["fee"], 80)
+            self.assertEqual(result["fees"][1], 80)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_idle_timeout_setting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "bunker.conf"
+            config.write_text(
+                "[bunker]\nidle_timeout = 15\nrpc_tls = false\n", encoding="utf-8"
+            )
+            config.chmod(0o600)
+            args = bunker.parse_args(
+                ["--data-dir", str(root), "--config", str(config)]
+            )
+            settings = bunker.load_settings(args)
+            self.assertEqual(settings.idle_timeout, 15)
+            self.assertFalse(settings.rpc_tls)
+
+
+class RPCParamsTests(unittest.TestCase):
+    def _client(self):
+        settings = bunker.Settings(data_dir=Path("/tmp"))
+        return bunker.MoneroRPC(settings, Path("/tmp"), "wallet")
+
+    def test_transfer_includes_payment_id(self):
+        client = self._client()
+        captured = {}
+
+        def fake_rpc(method, params=None, timeout=None, retry=False):
+            captured["method"] = method
+            captured["params"] = params
+            return {}
+
+        client.rpc = fake_rpc  # type: ignore[assignment]
+        client.transfer(REAL_ADDRESS, 123, 2, payment_id="0011223344556677")
+        self.assertEqual(captured["method"], "transfer")
+        self.assertEqual(captured["params"]["payment_id"], "0011223344556677")
+        self.assertEqual(captured["params"]["destinations"][0]["amount"], 123)
+
+    def test_restore_and_transfers_params(self):
+        client = self._client()
+        calls = []
+
+        def fake_rpc(method, params=None, timeout=None, retry=False):
+            calls.append((method, params))
+            return {"address": REAL_ADDRESS} if method.startswith("restore") else {}
+
+        client.rpc = fake_rpc  # type: ignore[assignment]
+        client.restore_wallet("w", "password123456", "seed words", 123, "English")
+        client.get_transfers()
+        self.assertEqual(calls[0][0], "restore_deterministic_wallet")
+        self.assertEqual(calls[0][1]["restore_height"], 123)
+        self.assertEqual(calls[1][0], "get_transfers")
+        self.assertTrue(calls[1][1]["pool"])
 
 
 class MiscTests(unittest.TestCase):

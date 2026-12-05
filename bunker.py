@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Elías Eduardo Liranza Pérez (eliaselp)
 """Linux Wallet Bunker.
 
 Gestor de wallets de Monero por consola, pensado para vivir dentro de un
@@ -38,9 +40,11 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -72,7 +76,7 @@ except ImportError:  # pragma: no cover
 
 
 APP_NAME = "linux_wallet_bunker"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data"
 MIN_PASSWORD_LENGTH = 12
 ATOMIC_UNITS = decimal.Decimal(10) ** 12
@@ -107,6 +111,10 @@ class AuthError(BunkerError):
     """No se pudo autenticar la wallet."""
 
 
+class TLSPinError(BunkerError):
+    """El certificado TLS del RPC local no coincide con el esperado."""
+
+
 class RPCError(BunkerError):
     """Error devuelto por monero-wallet-rpc."""
 
@@ -139,9 +147,13 @@ class Settings:
     init_data_dir: bool = False
     refresh_timeout: int = 120
     startup_timeout: int = 120
+    idle_timeout: int = 300
+    rpc_tls: bool = True
     rpc_binary: str = "monero-wallet-rpc"
     qrencode_binary: str = "qrencode"
+    openssl_binary: str = "openssl"
     qrencode_path: Optional[str] = None
+    openssl_path: Optional[str] = None
     monero_version: str = ""
 
 
@@ -206,6 +218,17 @@ La primera vez, copia bunker.conf.example a <data-dir>/bunker.conf.
         type=int,
         metavar="SEG",
         help="Segundos máximos para arrancar/descifrar (defecto: 120).",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        metavar="SEG",
+        help="Bloquear la wallet tras N segundos sin actividad; 0 desactiva (defecto: 300).",
+    )
+    parser.add_argument(
+        "--no-rpc-tls",
+        action="store_true",
+        help="Desactiva TLS en el RPC local (solo depuración; no recomendado).",
     )
     parser.add_argument(
         "--allow-unencrypted",
@@ -395,6 +418,15 @@ def load_settings(args: argparse.Namespace) -> Settings:
                 600,
                 "startup_timeout",
             )
+            settings.idle_timeout = _parse_int(
+                section.get("idle_timeout"),
+                settings.idle_timeout,
+                0,
+                86400,
+                "idle_timeout",
+            )
+            if section.get("rpc_tls") is not None:
+                settings.rpc_tls = _parse_bool(section.get("rpc_tls"))
             settings.rpc_binary = (
                 section.get("monero_wallet_rpc", settings.rpc_binary).strip()
                 or settings.rpc_binary
@@ -402,6 +434,10 @@ def load_settings(args: argparse.Namespace) -> Settings:
             settings.qrencode_binary = (
                 section.get("qrencode", settings.qrencode_binary).strip()
                 or settings.qrencode_binary
+            )
+            settings.openssl_binary = (
+                section.get("openssl", settings.openssl_binary).strip()
+                or settings.openssl_binary
             )
 
     env_network = os.environ.get("BUNKER_NETWORK")
@@ -425,11 +461,15 @@ def load_settings(args: argparse.Namespace) -> Settings:
     settings.startup_timeout = _env_int(
         "BUNKER_STARTUP_TIMEOUT", settings.startup_timeout, 20, 600
     )
+    settings.idle_timeout = _env_int("BUNKER_IDLE_TIMEOUT", settings.idle_timeout, 0, 86400)
+    settings.rpc_tls = _env_bool("BUNKER_RPC_TLS", settings.rpc_tls)
     settings.init_data_dir = _env_bool("BUNKER_INIT_DATA_DIR", settings.init_data_dir)
     if os.environ.get("BUNKER_RPC_BINARY"):
         settings.rpc_binary = os.environ["BUNKER_RPC_BINARY"]
     if os.environ.get("BUNKER_QRENCODE"):
         settings.qrencode_binary = os.environ["BUNKER_QRENCODE"]
+    if os.environ.get("BUNKER_OPENSSL"):
+        settings.openssl_binary = os.environ["BUNKER_OPENSSL"]
 
     if args.network:
         settings.network = args.network
@@ -455,6 +495,12 @@ def load_settings(args: argparse.Namespace) -> Settings:
         settings.startup_timeout = _parse_int(
             args.startup_timeout, settings.startup_timeout, 20, 600, "startup_timeout"
         )
+    if args.idle_timeout is not None:
+        settings.idle_timeout = _parse_int(
+            args.idle_timeout, settings.idle_timeout, 0, 86400, "idle_timeout"
+        )
+    if args.no_rpc_tls:
+        settings.rpc_tls = False
     if args.rpc_binary:
         settings.rpc_binary = args.rpc_binary
     if args.qrencode:
@@ -534,6 +580,27 @@ class UI:
         except EOFError as exc:
             raise UserCancelled("Entrada terminada (EOF)") from exc
         return value.strip() if strip else value
+
+    def ask_timeout(self, prompt: str, timeout: Optional[int]) -> Optional[str]:
+        """Lee una línea con timeout; None significa que expiró la sesión."""
+        if timeout is None or timeout <= 0:
+            return self.ask(prompt)
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        try:
+            ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        except (OSError, ValueError):
+            return self.ask("")
+        if not ready:
+            print()
+            return None
+        try:
+            line = sys.stdin.readline()
+        except (OSError, ValueError) as exc:
+            raise UserCancelled("Entrada terminada") from exc
+        if line == "":
+            raise UserCancelled("Entrada terminada (EOF)")
+        return line.strip()
 
     def secret(self, prompt: str) -> str:
         try:
@@ -816,37 +883,50 @@ def normalize_address(text: str) -> str:
     return value
 
 
-def parse_monero_uri(text: str) -> tuple[str, Optional[int]]:
-    """Acepta una dirección o una URI monero: con tx_amount.
+PAYMENT_ID_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 
-    No se ignoran parámetros en silencio: tx_payment_id y otros campos no
-    soportados se rechazan para no enviar un pago incompleto.
+
+def parse_monero_uri(
+    text: str,
+) -> tuple[str, Optional[int], Optional[str]]:
+    """Acepta una dirección o una URI monero: con tx_amount/tx_payment_id.
+
+    No se ignoran parámetros en silencio: lo no soportado se rechaza.
     """
     raw = (text or "").strip()
     if not raw.lower().startswith("monero:"):
-        return normalize_address(raw), None
+        return normalize_address(raw), None, None
     rest = raw[7:]
     address_part, separator, query = rest.partition("?")
     address = normalize_address(address_part)
     if not separator or not query:
-        return address, None
+        return address, None, None
     params = parse_qs(query, keep_blank_values=True)
-    unsupported = sorted(set(params) - {"tx_amount"})
+    unsupported = sorted(set(params) - {"tx_amount", "tx_payment_id"})
     if unsupported:
-        if "tx_payment_id" in unsupported:
-            raise BunkerError(
-                "Esta URI incluye tx_payment_id, que aún no está soportado. "
-                "Usa una dirección integrada o pega solo la dirección."
-            )
         raise BunkerError(
             "Parámetros de URI no soportados: " + ", ".join(unsupported)
         )
+    amount: Optional[int] = None
+    payment_id: Optional[str] = None
     if "tx_amount" in params:
         values = params["tx_amount"]
         if len(values) != 1 or not values[0].strip():
             raise BunkerError("tx_amount inválido en la URI")
-        return address, parse_xmr_amount(values[0])
-    return address, None
+        amount = parse_xmr_amount(values[0])
+    if "tx_payment_id" in params:
+        values = params["tx_payment_id"]
+        if len(values) != 1 or not PAYMENT_ID_RE.fullmatch(values[0].strip()):
+            raise BunkerError(
+                "tx_payment_id debe ser un payment ID hexadecimal de 16 caracteres"
+            )
+        payment_id = values[0].strip().lower()
+        if len(address) == 106:
+            raise BunkerError(
+                "La dirección ya es integrada y la URI también trae tx_payment_id; "
+                "no se pueden usar ambos a la vez"
+            )
+    return address, amount, payment_id
 
 
 def shorten(text: str, left: int = 14, right: int = 10) -> str:
@@ -935,6 +1015,15 @@ def resolve_dependencies(settings: Settings, ui: UI) -> None:
         ui.warn(
             "qrencode no está instalado o no es confiable: se mostrará la dirección, "
             "pero no el QR. En Debian/Ubuntu: sudo apt install qrencode"
+        )
+
+    if settings.rpc_tls:
+        settings.openssl_path = resolve_binary(settings.openssl_binary, "openssl")
+    else:
+        settings.openssl_path = None
+        ui.warn(
+            "TLS del RPC desactivado por --no-rpc-tls: la contraseña y la semilla "
+            "viajan en HTTP plano por loopback."
         )
 
 
@@ -1357,6 +1446,10 @@ class MoneroRPC:
         self._timeout = 60.0
         self._closed = False
         self._closing = False
+        self._ssl_context: Optional[ssl.SSLContext] = None
+        self._tls_fingerprint: Optional[bytes] = None
+        self._tls_cert_path: Optional[Path] = None
+        self._tls_key_path: Optional[Path] = None
 
     # -- ciclo de vida ----------------------------------------------------
 
@@ -1366,6 +1459,7 @@ class MoneroRPC:
         try:
             self._start_process()
             self._wipe_config()
+            self._wipe_tls_files()
             self._connect()
         except BaseException:
             self.close()
@@ -1413,6 +1507,7 @@ class MoneroRPC:
             lines.append("stagenet=1")
         elif self.settings.network == "testnet":
             lines.append("testnet=1")
+        lines.extend(self._prepare_tls())
 
         self._write_private(self._config_path, "\n".join(lines) + "\n")
         env = dict(os.environ)
@@ -1494,14 +1589,41 @@ class MoneroRPC:
         except (OSError, ValueError):
             return
 
+    def _new_connection(self) -> http.client.HTTPConnection:
+        if self.port is None:
+            raise BunkerError("El puerto RPC no está definido")
+        if self.settings.rpc_tls:
+            if self._ssl_context is None or self._tls_fingerprint is None:
+                raise BunkerError("TLS está activo pero falta el contexto/certificado")
+            connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+                "127.0.0.1",
+                int(self.port),
+                timeout=self._timeout,
+                context=self._ssl_context,
+            )
+            connection.connect()
+            peer_cert = connection.sock.getpeercert(binary_form=True)
+            if (
+                not peer_cert
+                or hashlib.sha256(peer_cert).digest() != self._tls_fingerprint
+            ):
+                connection.close()
+                raise TLSPinError(
+                    "El certificado TLS del RPC local no coincide con el generado. "
+                    "Posible impostor en el puerto; sesión abortada."
+                )
+            return connection
+        return http.client.HTTPConnection(
+            "127.0.0.1", int(self.port), timeout=self._timeout
+        )
+
     def _connect(self) -> None:
         last_error: Optional[BaseException] = None
         for _ in range(50):
             try:
-                self._conn = http.client.HTTPConnection(
-                    "127.0.0.1", int(self.port or 0), timeout=5
-                )
+                self._close_connection()
                 self._set_timeout(5)
+                self._conn = self._new_connection()
                 self.rpc("get_version", timeout=5)
                 if self.process is None or self.process.poll() is not None:
                     raise BunkerError(
@@ -1510,6 +1632,9 @@ class MoneroRPC:
                     )
                 self._set_timeout(60)
                 return
+            except TLSPinError:
+                self._close_connection()
+                raise
             except (BunkerError, OSError, http.client.HTTPException) as exc:
                 last_error = exc
                 self._close_connection()
@@ -1596,8 +1721,78 @@ class MoneroRPC:
             self._wipe_file(self._config_path)
             self._config_path = None
 
+    def _prepare_tls(self) -> list[str]:
+        if not self.settings.rpc_tls:
+            return []
+        if not self.settings.openssl_path:
+            raise BunkerError("TLS está activo pero no se encontró openssl")
+        if self._tmpdir is None:
+            raise BunkerError("No hay directorio temporal para TLS")
+        tls_dir = self._tmpdir / "tls"
+        tls_dir.mkdir(mode=0o700)
+        cert = tls_dir / "cert.pem"
+        key = tls_dir / "key.pem"
+        command = [
+            self.settings.openssl_path,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-sha256",
+            "-days",
+            "1",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-subj",
+            "/CN=127.0.0.1",
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise BunkerError(f"No se pudo generar el certificado TLS: {exc}") from exc
+        if result.returncode != 0 or not cert.is_file() or not key.is_file():
+            detail = (result.stderr or result.stdout or "").strip()[:300]
+            raise BunkerError(f"openssl no pudo generar el certificado TLS: {detail}")
+        with contextlib.suppress(OSError):
+            os.chmod(cert, 0o600)
+            os.chmod(key, 0o600)
+        try:
+            pem = cert.read_text(encoding="ascii")
+            der = ssl.PEM_cert_to_DER_cert(pem)
+        except (OSError, ValueError, ssl.SSLError) as exc:
+            raise BunkerError(f"Certificado TLS inválido: {exc}") from exc
+        self._tls_fingerprint = hashlib.sha256(der).digest()
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        self._ssl_context = context
+        self._tls_cert_path = cert
+        self._tls_key_path = key
+        return [
+            "rpc-ssl=enabled",
+            f"rpc-ssl-certificate={cert}",
+            f"rpc-ssl-private-key={key}",
+        ]
+
+    def _wipe_tls_files(self) -> None:
+        for path in (self._tls_cert_path, self._tls_key_path):
+            if path is not None:
+                self._wipe_file(path)
+        self._tls_cert_path = None
+        self._tls_key_path = None
+
     def _wipe_tmpdir(self) -> None:
         self._wipe_config()
+        self._wipe_tls_files()
         if self._tmpdir is not None:
             shutil.rmtree(self._tmpdir, ignore_errors=True)
             self._tmpdir = None
@@ -1620,9 +1815,10 @@ class MoneroRPC:
     def _reset_connection(self) -> None:
         self._close_connection()
         if self.port is not None:
-            self._conn = http.client.HTTPConnection(
-                "127.0.0.1", int(self.port), timeout=self._timeout
-            )
+            try:
+                self._conn = self._new_connection()
+            except (BunkerError, OSError, http.client.HTTPException):
+                self._conn = None
 
     def _http_post(
         self, body: str, authorization: Optional[str] = None
@@ -1787,16 +1983,123 @@ class MoneroRPC:
             "refresh", timeout=timeout or self.settings.refresh_timeout, retry=False
         )
 
-    def transfer(
-        self, address: str, amount: int, priority: int = 2, timeout: float = 300
+    def validate_address(
+        self, address: str, any_net_type: bool = False, timeout: float = 30
     ) -> dict[str, Any]:
         return self.rpc(
-            "transfer",
+            "validate_address",
+            {"address": address, "any_net_type": any_net_type},
+            timeout=timeout,
+        )
+
+    def restore_wallet(
+        self,
+        filename: str,
+        password: str,
+        seed: str,
+        restore_height: int = 0,
+        language: str = "English",
+        timeout: float = 600,
+    ) -> dict[str, Any]:
+        return self.rpc(
+            "restore_deterministic_wallet",
             {
-                "destinations": [{"amount": int(amount), "address": address}],
-                "account_index": 0,
-                "priority": int(priority),
+                "filename": filename,
+                "password": password,
+                "seed": seed,
+                "restore_height": int(restore_height),
+                "language": language,
+                "autosave_current": True,
             },
+            timeout=timeout,
+        )
+
+    def get_transfers(self, timeout: float = 120) -> dict[str, Any]:
+        return self.rpc(
+            "get_transfers",
+            {
+                "in": True,
+                "out": True,
+                "pending": True,
+                "failed": True,
+                "pool": True,
+                "refresh_pool": True,
+                "account_index": 0,
+            },
+            timeout=timeout,
+        )
+
+    def estimate_tx_size(
+        self,
+        n_inputs: int = 1,
+        n_outputs: int = 2,
+        ring_size: int = 16,
+        rct: bool = True,
+        timeout: float = 30,
+    ) -> Optional[int]:
+        try:
+            result = self.rpc(
+                "estimate_tx_size_and_weight",
+                {
+                    "n_inputs": int(n_inputs),
+                    "n_outputs": int(n_outputs),
+                    "ring_size": int(ring_size),
+                    "rct": bool(rct),
+                },
+                timeout=timeout,
+            )
+        except RPCError:
+            return None
+        try:
+            size = int(result.get("size") or 0)
+            weight = int(result.get("weight") or 0)
+        except (TypeError, ValueError):
+            return None
+        return max(size, weight) or None
+
+    def estimate_fee(self, priority: int = 2) -> Optional[int]:
+        size = self.estimate_tx_size()
+        # Si el RPC no puede calcular el tamaño (wallet recién creada, sin
+        # daemon, etc.), usamos un tamaño conservador típico de 1 entrada.
+        if not size:
+            size = 2000
+        info = daemon_fee_estimate(self.settings)
+        if not info:
+            return None
+        fees = info.get("fees") if isinstance(info.get("fees"), list) else []
+        priority_index = {1: 0, 2: 1, 3: 2}.get(int(priority))
+        per_byte = None
+        if priority_index is not None and priority_index < len(fees):
+            with contextlib.suppress(TypeError, ValueError):
+                per_byte = int(fees[priority_index])
+        if not per_byte:
+            with contextlib.suppress(TypeError, ValueError):
+                per_byte = int(info.get("fee") or 0)
+        if not per_byte:
+            return None
+        with contextlib.suppress(TypeError, ValueError):
+            mask = int(info.get("quantization_mask") or 1)
+            return estimate_fee_atomic(size, per_byte, mask)
+        return None
+
+    def transfer(
+        self,
+        address: str,
+        amount: int,
+        priority: int = 2,
+        payment_id: Optional[str] = None,
+        timeout: float = 300,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "destinations": [{"amount": int(amount), "address": address}],
+            "account_index": 0,
+            "priority": int(priority),
+        }
+        if payment_id:
+            params["payment_id"] = payment_id
+        return self.rpc(
+            "transfer",
+            params,
             timeout=timeout,
             retry=False,  # nunca reintentar un envío automáticamente
         )
@@ -1806,6 +2109,58 @@ def _pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _split_host_port(address: str) -> tuple[str, int]:
+    host, port = address.rsplit(":", 1)
+    return host.strip("[]"), int(port)
+
+
+def daemon_fee_estimate(settings: Settings) -> Optional[dict[str, Any]]:
+    """Consulta get_fee_estimate al monerod configurado (solo HTTP)."""
+    if settings.offline or not settings.daemon_address:
+        return None
+    try:
+        host, port = _split_host_port(settings.daemon_address)
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": "0",
+                "method": "get_fee_estimate",
+                "params": {"grace_blocks": 1},
+            },
+            separators=(",", ":"),
+        )
+        connection.request(
+            "POST", "/json_rpc", body, {"Content-Type": "application/json"}
+        )
+        response = connection.getresponse()
+        raw = response.read().decode("utf-8", "replace")
+        connection.close()
+        if response.status != 200:
+            return None
+        data = json.loads(raw)
+        if data.get("error"):
+            return None
+        result = data.get("result")
+        if isinstance(result, dict) and int(result.get("fee") or 0) > 0:
+            return result
+    except (OSError, ValueError, TypeError, http.client.HTTPException):
+        return None
+    return None
+
+
+def estimate_fee_atomic(
+    size_bytes: int, fee_per_byte: int, quantization_mask: int = 1
+) -> Optional[int]:
+    if size_bytes <= 0 or fee_per_byte <= 0:
+        return None
+    atomic = int(size_bytes) * int(fee_per_byte)
+    mask = int(quantization_mask or 1)
+    if mask > 1:
+        atomic = ((atomic + mask - 1) // mask) * mask
+    return atomic if atomic > 0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -1974,6 +2329,121 @@ def create_wallet_flow(settings: Settings, ui: UI) -> Optional[Wallet]:
     return load_wallet(settings.data_dir, name)
 
 
+def restore_wallet_flow(settings: Settings, ui: UI) -> Optional[Wallet]:
+    ui.clear()
+    ui.banner()
+    ui.title("RESTAURAR WALLET DESDE SEMILLA")
+    ui.warn(
+        "La semilla es la wallet. Escríbela sin cámaras ni screen sharing; la "
+        "entrada no se mostrará en pantalla."
+    )
+    print()
+    name = ui.ask("Nombre para la wallet restaurada (ej. wallet_recuperada): ")
+    try:
+        name = validate_wallet_name(name)
+    except BunkerError as exc:
+        ui.error(str(exc))
+        ui.pause()
+        return None
+    directory, _, keys_file = wallet_paths(settings.data_dir, name)
+    if directory.exists():
+        ui.error(f"Ya existe una carpeta llamada {name!r}.")
+        ui.pause()
+        return None
+    password = prompt_new_password(settings, ui)
+    seed = ""
+    try:
+        seed = ui.secret("Semilla (25 o 13 palabras): ").strip().lower()
+        words = seed.split()
+        if len(words) not in (13, 25):
+            ui.error(
+                "La semilla debe tener 25 palabras (o 13 para seeds cortas). "
+                "Sepáralas con espacios."
+            )
+            ui.pause()
+            return None
+        language = ui.ask("Idioma de la semilla [English]: ") or "English"
+        height_text = ui.ask(
+            "Altura de restauración (0 = escanear desde el génesis): "
+        ) or "0"
+        try:
+            restore_height = int(height_text)
+        except ValueError:
+            ui.error("La altura debe ser un número entero.")
+            ui.pause()
+            return None
+        if restore_height < 0:
+            ui.error("La altura no puede ser negativa.")
+            ui.pause()
+            return None
+        try:
+            directory.mkdir(mode=0o700)
+        except OSError as exc:
+            ui.error(f"No se pudo crear {directory}: {exc}")
+            ui.pause()
+            return None
+        with contextlib.suppress(OSError):
+            os.chmod(directory, 0o700)
+
+        rpc: Optional[MoneroRPC] = None
+        address = ""
+        try:
+            rpc = MoneroRPC(settings, directory, name)
+            with spinner("Iniciando motor Monero (RPC local)..."):
+                rpc.start()
+            with spinner("Restaurando wallet y validando semilla..."):
+                result = rpc.restore_wallet(
+                    name,
+                    password,
+                    seed,
+                    restore_height=restore_height,
+                    language=language,
+                )
+                address = str(result.get("address") or "").strip()
+                if not address:
+                    raise BunkerError(
+                        "El RPC no devolvió una dirección al restaurar la wallet"
+                    )
+            with contextlib.suppress(OSError):
+                write_meta(directory, name, settings.network, seed_confirmed=True)
+            with spinner("Cerrando wallet..."):
+                rpc.close()
+        except BaseException as exc:
+            if rpc is not None:
+                with contextlib.suppress(Exception):
+                    rpc.close()
+            if not keys_file.exists():
+                shutil.rmtree(directory, ignore_errors=True)
+            else:
+                ui.warn(
+                    "La wallet restaurada existe, pero ocurrió un error. Revisa la "
+                    "carpeta antes de usarla."
+                )
+            if isinstance(exc, BunkerError):
+                ui.error(str(exc))
+            else:
+                ui.error(f"Error inesperado: {exc}")
+            ui.pause()
+            return None
+        finally:
+            del seed
+            del password
+        ui.ok("Wallet restaurada.")
+        ui.info("Dirección restaurada:")
+        print(f"    {address}")
+        ui.warn(
+            "Verifica que la altura de restauración sea anterior al primer uso; "
+            "si el saldo no aparece, restaura con una altura menor y vuelve a sincronizar."
+        )
+        ui.pause()
+        return load_wallet(settings.data_dir, name)
+    except (KeyboardInterrupt, UserCancelled):
+        with contextlib.suppress(Exception):
+            del seed
+            del password
+        raise
+
+
 def authenticate_wallet(
     settings: Settings, ui: UI, wallet: Wallet
 ) -> Optional[MoneroRPC]:
@@ -2091,8 +2561,15 @@ def render_wallet(
     else:
         print("  2) Enviar XMR")
     print("  3) Actualizar saldo")
-    print("  4) Cerrar wallet y volver")
+    print("  4) Historial de transacciones")
+    print("  5) Cerrar wallet y volver")
     print(ui.cyan("-" * 64))
+    if settings.idle_timeout > 0:
+        print(
+            ui.yellow(
+                f"  Bloqueo automático tras {settings.idle_timeout}s sin actividad."
+            )
+        )
     print(ui.yellow("  La wallet permanece descifrada en memoria hasta cerrar sesión."))
 
 
@@ -2134,6 +2611,114 @@ def show_receive(ui: UI, settings: Settings, address: str) -> None:
     ui.info("Escanea el QR con la app de Monero o copia la dirección.")
 
 
+def history_entries(
+    result: dict[str, Any], chain_height: int = 0
+) -> list[dict[str, Any]]:
+    labels = [
+        ("in", "IN"),
+        ("out", "OUT"),
+        ("pending", "PEND"),
+        ("pool", "POOL"),
+        ("failed", "FAIL"),
+    ]
+    entries: list[dict[str, Any]] = []
+    for key, label in labels:
+        items = result.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                height = int(item.get("height") or 0)
+            except (TypeError, ValueError):
+                height = 0
+            try:
+                timestamp = int(item.get("timestamp") or 0)
+            except (TypeError, ValueError):
+                timestamp = 0
+            confirmations = item.get("confirmations")
+            if confirmations is None and height > 0 and chain_height >= height:
+                confirmations = chain_height - height + 1
+            try:
+                confirmations = int(confirmations or 0)
+            except (TypeError, ValueError):
+                confirmations = 0
+            destinations = item.get("destinations")
+            dest = ""
+            if isinstance(destinations, list) and destinations:
+                first = destinations[0]
+                if isinstance(first, dict):
+                    dest = str(first.get("address") or "")
+            entries.append(
+                {
+                    "type": label,
+                    "amount": item.get("amount", 0),
+                    "fee": item.get("fee", 0),
+                    "height": height,
+                    "confirmations": confirmations,
+                    "timestamp": timestamp,
+                    "txid": str(item.get("txid") or ""),
+                    "destination": dest,
+                    "payment_id": str(item.get("payment_id") or ""),
+                }
+            )
+    entries.sort(key=lambda entry: (entry["timestamp"], entry["height"]), reverse=True)
+    return entries
+
+
+def show_history(ui: UI, rpc: MoneroRPC, chain_height: int) -> None:
+    ui.clear()
+    ui.banner()
+    ui.title("HISTORIAL DE TRANSACCIONES")
+    try:
+        with spinner("Consultando transferencias..."):
+            result = rpc.get_transfers()
+    except BunkerError as exc:
+        ui.error(f"No se pudo obtener el historial: {exc}")
+        ui.warn(
+            "En modo offline el historial puede no estar disponible; el saldo "
+            "en caché sí se conserva."
+        )
+        ui.pause()
+        return
+    entries = history_entries(result, chain_height)
+    if not entries:
+        ui.info("No hay transferencias en la caché de esta wallet.")
+        ui.pause()
+        return
+    print(
+        f"  {'Tipo':<5} {'Monto':>16} {'Fee':>12} {'Conf':>5} {'Altura':>9}  "
+        "Fecha        TXID"
+    )
+    print("  " + "-" * 92)
+    for entry in entries[:25]:
+        amount = format_xmr(int(entry["amount"] or 0))
+        fee = format_xmr(int(entry["fee"] or 0)) if entry["type"] == "OUT" else "-"
+        if entry["timestamp"]:
+            date = _dt.datetime.fromtimestamp(entry["timestamp"]).strftime(
+                "%Y-%m-%d %H:%M"
+            )
+        else:
+            date = "-"
+        txid = shorten(entry["txid"], 10, 8) if entry["txid"] else "-"
+        line = (
+            f"  {entry['type']:<5} {amount:>16} {fee:>12} "
+            f"{entry['confirmations']:>5} {entry['height']:>9}  {date:<16} {txid}"
+        )
+        print(line)
+        if entry["destination"]:
+            print(f"        -> {shorten(entry['destination'], 20, 12)}")
+    if len(entries) > 25:
+        ui.info(f"Mostrando 25 de {len(entries)} transferencias.")
+    print()
+    ui.warn(
+        "Conf/Altura 0 y tipo POOL/PEND significan que la transacción aún no está "
+        "minada. Verifica antes de reintentar un envío."
+    )
+    ui.pause()
+
+
 def choose_priority(ui: UI) -> int:
     print()
     print("  Prioridad de la transacción:")
@@ -2171,11 +2756,28 @@ def show_send(
     ui.title("ENVIAR XMR")
     raw_address = ui.ask("Dirección destino: ")
     try:
-        address, uri_amount = parse_monero_uri(raw_address)
+        address, uri_amount, payment_id = parse_monero_uri(raw_address)
     except BunkerError as exc:
         ui.error(str(exc))
         ui.pause()
         return False
+    try:
+        validation = rpc.validate_address(address)
+    except BunkerError as exc:
+        ui.warn(f"No se pudo validar la dirección contra el RPC: {exc}")
+        validation = {}
+    if validation:
+        if not validation.get("valid"):
+            ui.error("El RPC considera que la dirección no es válida.")
+            ui.pause()
+            return False
+        nettype = str(validation.get("nettype") or "").lower()
+        if nettype and nettype != settings.network:
+            ui.error(
+                f"La dirección es de {nettype}, pero estás en {settings.network}."
+            )
+            ui.pause()
+            return False
     if uri_amount is not None:
         default_amount = format_xmr(uri_amount)
         raw_amount = ui.ask(f"Monto a enviar (XMR) [{default_amount}]: ")
@@ -2197,6 +2799,8 @@ def show_send(
             ui.pause()
             return False
     priority = choose_priority(ui)
+    with spinner("Estimando comisión..."):
+        fee_estimate = rpc.estimate_fee(priority)
 
     unlocked = int(balance.get("unlocked_balance", 0) or 0)
     total = int(balance.get("balance", 0) or 0)
@@ -2204,12 +2808,24 @@ def show_send(
     ui.banner()
     ui.title("CONFIRMAR ENVÍO")
     print(f"  Destino   : {address}")
+    if payment_id:
+        print(f"  Payment ID: {payment_id}")
     print(f"  Monto     : {ui.bold(format_xmr(amount) + ' XMR')}")
     print(f"  Prioridad : {priority} (1=baja, 2=normal, 3=alta)")
     print(f"  Saldo     : {format_xmr(total)} XMR")
     print(f"  Disponible: {format_xmr(unlocked)} XMR")
+    if fee_estimate is not None:
+        print(f"  Comisión  : ≈ {format_xmr(fee_estimate)} XMR (estimada)")
+        print(f"  Total est.: ≈ {format_xmr(amount + fee_estimate)} XMR")
+    else:
+        print("  Comisión  : se calculará al firmar (estimación no disponible)")
     print()
     ui.warn("La comisión de red se descuenta aparte. La operación es IRREVERSIBLE.")
+    if fee_estimate is not None and amount + fee_estimate > unlocked:
+        ui.warn(
+            "El monto más la comisión estimada supera el saldo disponible; "
+            "el nodo podría rechazar la transacción."
+        )
     if amount > unlocked:
         print()
         ui.error(
@@ -2225,7 +2841,7 @@ def show_send(
 
     try:
         with spinner("Firmando y transmitiendo la transacción..."):
-            result = rpc.transfer(address, amount, priority)
+            result = rpc.transfer(address, amount, priority, payment_id=payment_id)
     except RPCError as exc:
         ui.error(f"El nodo rechazó la transacción: {exc}")
         ui.pause()
@@ -2240,7 +2856,8 @@ def show_send(
         ui.error(str(exc))
         ui.warn(
             "No reintentes a ciegas: si fue un timeout, la transacción pudo haberse "
-            "firmado o transmitido. Verifica el historial/txpool antes de repetir."
+            "firmado o transmitido. Usa la opción 4 (Historial) para verificar "
+            "pool/pendientes antes de repetir."
         )
         ui.pause()
         return False
@@ -2297,9 +2914,20 @@ def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
         elif settings.offline:
             ui.warn("Modo offline: solo se muestra la caché local.")
 
+        idle_timeout = settings.idle_timeout
         while True:
+            last_activity = time.monotonic()
             render_wallet(ui, settings, wallet, address, balance, height, refreshed_at)
-            choice = ui.ask("Opción: ").strip().lower()
+            remaining: Optional[int] = None
+            if idle_timeout > 0:
+                remaining = max(1, int(idle_timeout - (time.monotonic() - last_activity)))
+            choice = ui.ask_timeout("Opción: ", remaining)
+            if choice is None:
+                ui.warn(
+                    "Sesión bloqueada por inactividad. La wallet se cerrará y "
+                    "deberás introducir la contraseña de nuevo."
+                )
+                break
             if choice in ("1", "r", "recibir"):
                 show_receive(ui, settings, address)
                 ui.pause()
@@ -2324,7 +2952,9 @@ def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
                         _dt.datetime.now().strftime("%H:%M:%S") if fresh else None
                     )
                 ui.pause()
-            elif choice in ("4", "s", "salir", "q", "cerrar"):
+            elif choice in ("4", "h", "historial"):
+                show_history(ui, rpc, height)
+            elif choice in ("5", "s", "salir", "q", "cerrar"):
                 break
             else:
                 ui.warn("Opción no válida.")
@@ -2351,6 +2981,7 @@ def wallet_menu(settings: Settings, ui: UI) -> None:
         print()
         print(ui.cyan("-" * 64))
         print("  n) Crear nueva wallet")
+        print("  i) Restaurar/importar desde semilla")
         print("  r) Recargar lista")
         print("  q) Salir")
         print(ui.cyan("-" * 64))
@@ -2361,6 +2992,9 @@ def wallet_menu(settings: Settings, ui: UI) -> None:
             return
         if choice in ("n", "nueva", "crear"):
             create_wallet_flow(settings, ui)
+            continue
+        if choice in ("i", "importar", "restaurar"):
+            restore_wallet_flow(settings, ui)
             continue
         if choice in ("r", "recargar"):
             continue
