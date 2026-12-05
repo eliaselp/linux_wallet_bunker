@@ -7,7 +7,7 @@ externas de Python) que organiza varias wallets de Monero en carpetas dentro de
 un volumen LUKS/VeraCrypt. La interfaz es el script; el motor es
 `monero-wallet-rpc`, el binario oficial del paquete Monero CLI.
 
-> **Estado: alpha (v0.5.0).** No está auditado. Pruébalo primero en `stagenet`
+> **Estado: alpha (v0.6.0).** No está auditado. Pruébalo primero en `stagenet`
 > y con cantidades pequeñas. Lee [docs/SECURITY.md](docs/SECURITY.md) antes de
 > usarlo con fondos reales. Cambios: [CHANGELOG.md](CHANGELOG.md).
 
@@ -36,6 +36,9 @@ un volumen LUKS/VeraCrypt. La interfaz es el script; el motor es
   fallidas; útil para verificar un envío tras un timeout.
 - **Bloqueo por inactividad** configurable: cierra la wallet y pide la
   contraseña otra vez.
+- **Interfaz interactiva**: menús tipo GUI en la terminal con flechas, Enter,
+  atajos de teclado y **clic de ratón** (SGR mouse), con pantalla alternativa y
+  selección resaltada.
 - Redibuja la interfaz después de cada acción.
 - Funciona en modo `--offline` para consultar direcciones/saldo en caché sin
   conectar a ningún nodo.
@@ -232,6 +235,24 @@ Al arrancar:
   u) Enviar transacción firmada
   5) Cerrar wallet y volver
 ```
+
+### Interfaz interactiva
+
+Los menús se dibujan en una pantalla alternativa con una caja Unicode y la
+opción seleccionada resaltada:
+
+- `↑` / `↓` o `k` / `j`: mover.
+- `Enter`: seleccionar.
+- `Home` / `End` / `PageUp` / `PageDown`: saltar.
+- `1`…`9`, `n`, `i`, `w`, `r`, `f`, `u`, `5`: atajos directos.
+- **Ratón**: clic izquierdo sobre una opción para seleccionarla/activarla;
+  rueda para mover.
+- `q` o `Esc`: salir/cerrar.
+
+Los formularios que reciben datos sensibles (contraseña, semilla, dirección,
+monto) siguen siendo entrada de texto; la confirmación de envío sigue exigiendo
+escribir `ENVIAR` como control de seguridad. Si la terminal no es interactiva,
+se usa el modo numerado de respaldo.
 
 ### Recibir
 

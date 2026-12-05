@@ -51,8 +51,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
+import tty
 from collections import deque
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -78,7 +80,7 @@ except ImportError:  # pragma: no cover
 
 
 APP_NAME = "linux_wallet_bunker"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data"
 MIN_PASSWORD_LENGTH = 12
 ATOMIC_UNITS = decimal.Decimal(10) ** 12
@@ -826,6 +828,258 @@ def spinner(message: str, enabled: Optional[bool] = None) -> Iterator[None]:
 # ---------------------------------------------------------------------------
 # Utilidades de wallet
 # ---------------------------------------------------------------------------
+
+
+MENU_TIMEOUT = object()
+
+
+@dataclasses.dataclass
+class MenuItem:
+    label: str
+    value: Any
+    hint: str = ""
+    shortcut: str = ""
+    enabled: bool = True
+
+
+def _read_menu_key(fd: int, timeout: Optional[float]) -> Optional[bytes]:
+    """Lee una tecla o secuencia ANSI; None significa timeout."""
+    try:
+        ready, _, _ = select.select([fd], [], [], timeout)
+    except (OSError, ValueError):
+        return b""
+    if not ready:
+        return None
+    try:
+        data = os.read(fd, 1)
+    except OSError:
+        return b""
+    if not data:
+        return b""
+    if data != b"\x1b":
+        return data
+
+    chunks = [data]
+    deadline = time.monotonic() + 0.04
+    while time.monotonic() < deadline:
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.01)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            break
+        try:
+            chunks.append(os.read(fd, 1))
+        except OSError:
+            break
+        sequence = b"".join(chunks)
+        if sequence.startswith(b"\x1b[<") and sequence.endswith((b"M", b"m")):
+            break
+        if not sequence.startswith(b"\x1b[<") and len(sequence) >= 8:
+            break
+        if len(sequence) >= 32:
+            break
+    return b"".join(chunks)
+
+
+@contextlib.contextmanager
+def _menu_terminal() -> Iterator[int]:
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    sys.stdout.write("\033[?1049h\033[?1000h\033[?1006h\033[?25l")
+    sys.stdout.flush()
+    try:
+        yield fd
+    finally:
+        sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def _menu_draw(
+    title: str,
+    items: list[MenuItem],
+    header: Optional[list[str]],
+    footer: Optional[str],
+    selected: int,
+    timeout: Optional[float],
+) -> dict[int, int]:
+    columns, _ = shutil.get_terminal_size((80, 24))
+    width = max(48, min(columns - 2, 100))
+    inner = width - 2
+    content_width = width - 4
+
+    def box_line(text: str = "", style: Optional[str] = None) -> str:
+        clipped = text[:content_width].ljust(content_width)
+        if style:
+            clipped = f"{style}{clipped}\033[0m"
+        return "║ " + clipped + " ║"
+
+    out = ["╔" + "═" * inner + "╗"]
+    out.append(box_line("  " + title))
+    out.append("╠" + "═" * inner + "╣")
+    if header:
+        for line in header:
+            out.append(box_line("  " + line))
+        out.append("╟" + "─" * inner + "╢")
+
+    rows: dict[int, int] = {}
+    for index, item in enumerate(items):
+        prefix = "▶ " if index == selected else "  "
+        shortcut = f"{item.shortcut}) " if item.shortcut else ""
+        hint = item.hint
+        available = max(1, content_width - len(prefix) - len(shortcut) - len(hint) - 1)
+        label = item.label
+        if len(label) > available:
+            label = label[: max(1, available - 1)] + "…"
+        text = prefix + shortcut + label
+        if hint:
+            text += " " * max(1, content_width - len(text) - len(hint)) + hint
+        text = text[:content_width].ljust(content_width)
+        if not item.enabled:
+            style = "\033[2m"
+        elif index == selected:
+            style = "\033[7m"
+        else:
+            style = None
+        out.append("║ " + (f"{style}{text}\033[0m" if style else text) + " ║")
+        rows[len(out)] = index
+
+    out.append("╟" + "─" * inner + "╢")
+    default_footer = "↑/↓ mover · Enter seleccionar · clic de ratón · q salir"
+    if timeout is not None and timeout > 0:
+        default_footer += f" · bloqueo {timeout}s"
+    out.append(box_line("  " + (footer or default_footer)))
+    out.append("╚" + "═" * inner + "╝")
+    sys.stdout.write("\033[2J\033[H" + "\n".join(out) + "\n")
+    sys.stdout.flush()
+    return rows
+
+
+def _fallback_menu(
+    ui: UI, title: str, items: list[MenuItem], header: Optional[list[str]]
+) -> Any:
+    print(title)
+    for line in header or []:
+        print(f"  {line}")
+    for index, item in enumerate(items, start=1):
+        state = "" if item.enabled else " (no disponible)"
+        shortcut = f" [{item.shortcut}]" if item.shortcut else ""
+        print(f"  {index}) {item.label}{state}{shortcut}")
+    while True:
+        choice = ui.ask("Opción: ").strip().lower()
+        if choice in ("q", "salir"):
+            return None
+        if choice.isdigit() and 1 <= int(choice) <= len(items):
+            item = items[int(choice) - 1]
+            if item.enabled:
+                return item.value
+        for item in items:
+            if item.enabled and item.shortcut and choice == item.shortcut.lower():
+                return item.value
+        ui.warn("Opción no válida.")
+
+
+def select_menu(
+    ui: UI,
+    title: str,
+    items: list[MenuItem],
+    header: Optional[list[str]] = None,
+    footer: Optional[str] = None,
+    timeout: Optional[float] = None,
+    initial: Optional[int] = None,
+) -> Any:
+    """Menú interactivo con flechas, atajos y ratón.
+
+    Devuelve el value del ítem elegido, None al cancelar, o MENU_TIMEOUT.
+    """
+    if not items:
+        return None
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        return _fallback_menu(ui, title, items, header)
+
+    enabled = [index for index, item in enumerate(items) if item.enabled]
+    if not enabled:
+        return None
+    if initial is None or initial not in enabled:
+        selected = enabled[0]
+    else:
+        selected = initial
+
+    def move(delta: int) -> None:
+        nonlocal selected
+        current = selected
+        for _ in range(len(items)):
+            current = (current + delta) % len(items)
+            if items[current].enabled:
+                selected = current
+                return
+
+    with _menu_terminal() as fd:
+        while True:
+            rows = _menu_draw(
+                title, items, header, footer, selected, timeout
+            )
+            key = _read_menu_key(fd, timeout if timeout and timeout > 0 else None)
+            if key is None:
+                return MENU_TIMEOUT
+            if key == b"":
+                return None
+            if key in (b"\r", b"\n"):
+                if items[selected].enabled:
+                    return items[selected].value
+                continue
+            if key in (b"q", b"Q", b"\x1b"):
+                return None
+            if key in (b"\x1b[A", b"\x1bOA", b"k", b"K"):
+                move(-1)
+                continue
+            if key in (b"\x1b[B", b"\x1bOB", b"j", b"J"):
+                move(1)
+                continue
+            if key in (b"\x1b[H", b"\x1b[1~", b"\x1b[7~"):
+                selected = enabled[0]
+                continue
+            if key in (b"\x1b[F", b"\x1b[4~", b"\x1b[8~"):
+                selected = enabled[-1]
+                continue
+            if key in (b"\x1b[5~",):
+                move(-5)
+                continue
+            if key in (b"\x1b[6~",):
+                move(5)
+                continue
+            if key in (b"\x03",):
+                raise KeyboardInterrupt
+            if key.startswith(b"\x1b[<"):
+                match = re.match(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])", key)
+                if match:
+                    button = int(match.group(1))
+                    y = int(match.group(3))
+                    final = match.group(4)
+                    if button & 64:
+                        move(-1 if button == 64 else 1)
+                        continue
+                    if (button & 3) == 0 and final == b"M":
+                        index = rows.get(y)
+                        if index is not None and items[index].enabled:
+                            selected = index
+                            return items[index].value
+                continue
+            try:
+                text = key.decode("utf-8", "ignore").lower()
+            except Exception:
+                text = ""
+            # Los atajos explícitos tienen prioridad sobre el índice numérico:
+            # en la sesión "5" cierra, aunque sea el quinto ítem visual.
+            for item in items:
+                if item.enabled and item.shortcut and text == item.shortcut.lower():
+                    return item.value
+            if key.isdigit() and key != b"0":
+                index = int(key) - 1
+                if 0 <= index < len(items) and items[index].enabled:
+                    return items[index].value
 
 
 @dataclasses.dataclass
@@ -3755,44 +4009,89 @@ def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
         elif settings.offline:
             ui.warn("Modo offline: solo se muestra la caché local.")
 
-        idle_timeout = settings.idle_timeout
+        idle_timeout = settings.idle_timeout if settings.idle_timeout > 0 else None
         while True:
-            last_activity = time.monotonic()
-            render_wallet(ui, settings, wallet, address, balance, height, refreshed_at)
-            remaining: Optional[int] = None
-            if idle_timeout > 0:
-                remaining = max(1, int(idle_timeout - (time.monotonic() - last_activity)))
-            choice = ui.ask_timeout("Opción: ", remaining)
+            header = [
+                f"Wallet: {wallet.name}"
+                + ("   [watch-only]" if wallet_is_watch_only(wallet) else ""),
+                f"Red: {settings.network}   Nodo: "
+                + ("OFFLINE" if settings.offline else (settings.daemon_address or "-")),
+                f"Dirección: {shorten(address)}",
+                f"Saldo: {format_xmr(int(balance.get('balance', 0)))} XMR   "
+                f"Disponible: {format_xmr(int(balance.get('unlocked_balance', 0)))} XMR",
+                f"Altura: {height}   Actualizado: {refreshed_at or 'caché local'}",
+            ]
+            if wallet.meta.get("seed_confirmed") is False:
+                header.append(
+                    "Semilla NO confirmada: el envío está bloqueado hasta verificarla."
+                )
+            items = [
+                MenuItem("Recibir (dirección + QR)", "receive", shortcut="1"),
+                MenuItem(
+                    "Preparar envío (sin firmar)"
+                    if wallet_is_watch_only(wallet)
+                    else "Enviar XMR",
+                    "prepare" if wallet_is_watch_only(wallet) else "send",
+                    shortcut="2",
+                ),
+                MenuItem("Actualizar saldo", "refresh", shortcut="3"),
+                MenuItem(
+                    "Historial de transacciones", "history", shortcut="4"
+                ),
+            ]
+            if not wallet_is_watch_only(wallet):
+                items.append(
+                    MenuItem(
+                        "Firmar transacción desde archivo",
+                        "sign",
+                        shortcut="f",
+                    )
+                )
+            items.extend(
+                [
+                    MenuItem("Enviar transacción firmada", "submit", shortcut="u"),
+                    MenuItem("Cerrar wallet y volver", "close", shortcut="5"),
+                ]
+            )
+            choice = select_menu(
+                ui,
+                "LINUX WALLET BUNKER · SESIÓN",
+                items,
+                header=header,
+                footer="↑/↓ mover · Enter seleccionar · ratón clic · q cerrar",
+                timeout=idle_timeout,
+            )
             if choice is None:
+                break
+            if choice == MENU_TIMEOUT:
                 ui.warn(
                     "Sesión bloqueada por inactividad. La wallet se cerrará y "
                     "deberás introducir la contraseña de nuevo."
                 )
                 break
-            if choice in ("1", "r", "recibir"):
+            if choice == "close":
+                break
+            if choice == "receive":
                 show_receive(ui, settings, address)
                 ui.pause()
-            elif choice in ("2", "e", "enviar"):
-                if wallet_is_watch_only(wallet):
-                    show_prepare_unsigned(ui, settings, rpc, wallet, balance)
-                elif settings.offline:
+            elif choice == "send":
+                if settings.offline:
                     ui.warn("Modo offline: el envío está bloqueado.")
                     ui.pause()
                     continue
-                else:
-                    sent = show_send(ui, settings, rpc, wallet, balance)
-                    if sent:
-                        try:
-                            balance = rpc.get_balance()
-                            height = rpc.get_height()
-                            refreshed_at = None
-                        except BunkerError:
-                            pass
-            elif choice in ("p", "preparar", "unsigned"):
+                sent = show_send(ui, settings, rpc, wallet, balance)
+                if sent:
+                    try:
+                        balance = rpc.get_balance()
+                        height = rpc.get_height()
+                        refreshed_at = None
+                    except BunkerError:
+                        pass
+            elif choice == "prepare":
                 show_prepare_unsigned(ui, settings, rpc, wallet, balance)
-            elif choice in ("f", "firmar", "sign"):
+            elif choice == "sign":
                 sign_transaction_file(ui, settings, rpc, wallet)
-            elif choice in ("u", "submit", "transmitir"):
+            elif choice == "submit":
                 if submit_signed_transaction(ui, settings, rpc, wallet):
                     try:
                         balance = rpc.get_balance()
@@ -3800,7 +4099,7 @@ def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
                         refreshed_at = None
                     except BunkerError:
                         pass
-            elif choice in ("3", "a", "actualizar"):
+            elif choice == "refresh":
                 refreshed = refresh_session(settings, ui, rpc, show_message=True)
                 if refreshed is not None:
                     balance, height, fresh = refreshed
@@ -3808,13 +4107,8 @@ def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
                         _dt.datetime.now().strftime("%H:%M:%S") if fresh else None
                     )
                 ui.pause()
-            elif choice in ("4", "h", "historial"):
+            elif choice == "history":
                 show_history(ui, rpc, height)
-            elif choice in ("5", "s", "salir", "q", "cerrar"):
-                break
-            else:
-                ui.warn("Opción no válida.")
-                ui.pause()
     finally:
         if rpc is not None:
             with spinner("Cerrando wallet..."):
@@ -3824,47 +4118,85 @@ def wallet_session(settings: Settings, ui: UI, wallet: Wallet) -> None:
 def wallet_menu(settings: Settings, ui: UI) -> None:
     while True:
         wallets = list_wallets(settings.data_dir)
-        ui.clear()
-        ui.banner()
-        ui.title("WALLETS DISPONIBLES")
-        if wallets:
-            for index, wallet in enumerate(wallets, start=1):
-                network = str(wallet.meta.get("network") or "").strip()
-                suffix = f"  [{network}]" if network else ""
-                print(f"  {index}) {wallet.name}{suffix}")
-        else:
-            ui.warn("No hay wallets todavía.")
-        print()
-        print(ui.cyan("-" * 64))
-        print("  n) Crear nueva wallet")
-        print("  i) Restaurar/importar desde semilla")
-        print("  w) Crear watch-only (solo ver)")
-        print("  r) Recargar lista")
-        print("  q) Salir")
-        print(ui.cyan("-" * 64))
-        if settings.monero_version:
-            print(f"  Motor: {settings.monero_version}")
-        choice = ui.ask("Opción: ").strip().lower()
-        if choice in ("q", "salir"):
+        items: list[MenuItem] = []
+        for index, wallet in enumerate(wallets, start=1):
+            network = str(wallet.meta.get("network") or "").strip()
+            hint_parts = []
+            if network:
+                hint_parts.append(network)
+            if wallet_is_watch_only(wallet):
+                hint_parts.append("watch-only")
+            if wallet.meta.get("seed_confirmed") is False:
+                hint_parts.append("semilla sin confirmar")
+            items.append(
+                MenuItem(
+                    label=wallet.name,
+                    hint=" · ".join(hint_parts),
+                    shortcut=str(index) if index <= 9 else "",
+                    value=("open", wallet),
+                )
+            )
+        items.extend(
+            [
+                MenuItem(
+                    label="Crear nueva wallet",
+                    shortcut="n",
+                    value=("create", None),
+                ),
+                MenuItem(
+                    label="Restaurar/importar desde semilla",
+                    shortcut="i",
+                    value=("restore", None),
+                ),
+                MenuItem(
+                    label="Crear watch-only (solo ver)",
+                    shortcut="w",
+                    value=("watch", None),
+                ),
+                MenuItem(
+                    label="Recargar lista",
+                    shortcut="r",
+                    value=("reload", None),
+                ),
+                MenuItem(
+                    label="Salir",
+                    shortcut="q",
+                    value=("quit", None),
+                ),
+            ]
+        )
+        header = [
+            f"Wallets encontradas: {len(wallets)}",
+            f"Motor: {settings.monero_version or 'no detectado'}",
+            f"Datos: {settings.data_dir}",
+        ]
+        if not wallets:
+            header.append("No hay wallets todavía.")
+        choice = select_menu(
+            ui,
+            "LINUX WALLET BUNKER · WALLETS",
+            items,
+            header=header,
+            footer="↑/↓ mover · Enter abrir · ratón clic · n/i/w/r · q salir",
+        )
+        if choice is None or choice == MENU_TIMEOUT:
             return
-        if choice in ("n", "nueva", "crear"):
+        action, wallet = choice
+        if action == "quit":
+            return
+        if action == "reload":
+            continue
+        if action == "create":
             create_wallet_flow(settings, ui)
             continue
-        if choice in ("i", "importar", "restaurar"):
+        if action == "restore":
             restore_wallet_flow(settings, ui)
             continue
-        if choice in ("w", "watch", "watch-only"):
+        if action == "watch":
             create_watch_only_flow(settings, ui)
             continue
-        if choice in ("r", "recargar"):
-            continue
-        if choice.isdigit():
-            index = int(choice)
-            if 1 <= index <= len(wallets):
-                wallet_session(settings, ui, wallets[index - 1])
-                continue
-        ui.warn("Opción no válida.")
-        ui.pause()
+        if action == "open" and isinstance(wallet, Wallet):
+            wallet_session(settings, ui, wallet)
 
 
 # ---------------------------------------------------------------------------

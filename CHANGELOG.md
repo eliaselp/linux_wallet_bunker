@@ -3,6 +3,22 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 Versionado semántico.
 
+## [0.6.0] — 2026-12-05
+
+### Añadido
+
+- **Navegación interactiva tipo GUI en terminal** para el menú de wallets y la
+  sesión: flechas ↑/↓, Home/End, PageUp/PageDown, Enter, atajos numéricos y de
+  letras, y **clic de ratón** (SGR mouse). Pantalla alternativa, caja Unicode,
+  selección resaltada y pie con ayuda.
+- Fallback numerado para terminales sin TTY/ratón.
+- Atajos compatibles: `1-4`, `f`, `u`, `5`, `n`, `i`, `w`, `r`, `q`.
+
+### Corregido
+
+- Los atajos explícitos tienen prioridad sobre el índice numérico (por ejemplo
+  `5` cierra la wallet aunque sea el quinto ítem de la lista).
+
 ## [0.5.0] — 2026-12-05
 
 ### Añadido
